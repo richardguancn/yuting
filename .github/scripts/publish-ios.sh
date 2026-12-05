@@ -67,7 +67,9 @@ PY
 xcodebuild -exportArchive -archivePath "$work/YuTing.xcarchive" \
     -exportPath "$work/export" -exportOptionsPlist "$work/ExportOptions.plist"
 
+packages=("$work/export/"*.ipa)
+[[ "${#packages[@]}" -eq 1 && -f "${packages[0]}" ]] || { echo "Expected one exported iOS package"; exit 1; }
 key_path="$work/AuthKey_$ASC_KEY_ID.p8"
 printf '%s\n' "$ASC_PRIVATE_KEY" > "$key_path"
-xcrun altool --upload-app --type ios --file "$work/export/YuTing.ipa" \
+xcrun altool --upload-app -t ios -f "${packages[0]}" \
     --api-key "$ASC_KEY_ID" --api-issuer "$ASC_ISSUER_ID" --p8-file-path "$key_path"
