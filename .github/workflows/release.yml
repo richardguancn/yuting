@@ -1,0 +1,158 @@
+name: Build and release YuTing
+
+on:
+  push:
+    tags: ['v[0-9]*']
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yuting-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      marketing: ${{ steps.version.outputs.marketing }}
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - id: version
+        shell: bash
+        run: |
+          version=1.0.0
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release tags must use vMAJOR.MINOR.PATCH, for example v1.0.0."
+              exit 1
+            fi
+            version="${GITHUB_REF_NAME#v}"
+          fi
+          echo "marketing=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: version
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the macOS app
+        env:
+          VERSION: ${{ needs.version.outputs.marketing }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+        run: |
+          xcodebuild -project mac_app/YuTingServer.xcodeproj -scheme YuTingServer \
+            -configuration Release -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/yuting-macos" \
+            ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" build
+      - name: Package the app and its book processing code
+        env:
+          MACOS_CERTIFICATE_P12: ${{ github.ref_type == 'tag' && secrets.MACOS_CERTIFICATE_P12 || '' }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ github.ref_type == 'tag' && secrets.MACOS_CERTIFICATE_PASSWORD || '' }}
+          ASC_KEY_ID: ${{ github.ref_type == 'tag' && secrets.ASC_KEY_ID || '' }}
+          ASC_ISSUER_ID: ${{ github.ref_type == 'tag' && secrets.ASC_ISSUER_ID || '' }}
+          ASC_PRIVATE_KEY: ${{ github.ref_type == 'tag' && secrets.ASC_PRIVATE_KEY || '' }}
+        run: |
+          bash .github/scripts/package-macos.sh \
+            "$RUNNER_TEMP/yuting-macos/Build/Products/Release/YuTingServer.app" \
+            "$RUNNER_TEMP/macos-release"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YuTing-macOS
+          path: ${{ runner.temp }}/macos-release/
+          if-no-files-found: error
+
+  publish-macos:
+    needs: macos
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: YuTing-macOS
+          path: release
+      - name: Publish the macOS download
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if assets="$(gh release view "$tag" --repo "$REPO" --json assets --jq '.assets[].name')"; then
+            for asset in release/YuTing-macOS.zip release/YuTing-macOS.zip.sha256; do
+              if ! grep -Fxq "$(basename "$asset")" <<< "$assets"; then
+                gh release upload "$tag" --repo "$REPO" "$asset"
+              fi
+            done
+          else
+            signing="$(cat release/macos-signing.txt)"
+            gh release create "$tag" --repo "$REPO" --verify-tag --title "鱼听 $tag" \
+              --notes "macOS 14 或更新版本，支持 Apple 芯片与 Intel。macOS 签名状态：$signing。iOS 测试版通过 TestFlight 分发。" \
+              release/YuTing-macOS.zip release/YuTing-macOS.zip.sha256
+          fi
+
+  ios:
+    needs: version
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for iOS devices without signing
+        env:
+          VERSION: ${{ needs.version.outputs.marketing }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+        run: |
+          xcodebuild -project ios_app/YuTing.xcodeproj -scheme YuTing \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/yuting-ios" \
+            CODE_SIGNING_ALLOWED=NO MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" build
+          ditto -c -k --keepParent "$RUNNER_TEMP/yuting-ios/Build/Products/Release-iphoneos/YuTing.app" \
+            "$RUNNER_TEMP/YuTing-iOS-unsigned.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: YuTing-iOS-unsigned
+          path: ${{ runner.temp }}/YuTing-iOS-unsigned.zip
+          if-no-files-found: error
+      - name: Check TestFlight configuration
+        id: signing
+        if: github.ref_type == 'tag'
+        env:
+          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        shell: bash
+        run: |
+          missing=()
+          for name in IOS_CERTIFICATE_P12 IOS_CERTIFICATE_PASSWORD IOS_PROVISIONING_PROFILE ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY; do
+            if [[ -z "${!name}" ]]; then
+              missing+=("$name")
+            fi
+          done
+          if [[ ${#missing[@]} -gt 0 ]]; then
+            echo "::notice::TestFlight upload skipped. Missing GitHub secrets: ${missing[*]}"
+          else
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Sign iOS and upload to TestFlight
+        if: steps.signing.outputs.ready == 'true'
+        env:
+          VERSION: ${{ needs.version.outputs.marketing }}
+          BUILD_NUMBER: ${{ needs.version.outputs.build }}
+          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISIONING_PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: bash .github/scripts/publish-ios.sh "$VERSION" "$BUILD_NUMBER"
