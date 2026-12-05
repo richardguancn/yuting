@@ -38,7 +38,7 @@ jobs:
     needs: version
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Build the macOS app
@@ -62,7 +62,7 @@ jobs:
           bash .github/scripts/package-macos.sh \
             "$RUNNER_TEMP/yuting-macos/Build/Products/Release/YuTingServer.app" \
             "$RUNNER_TEMP/macos-release"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: YuTing-macOS
           path: ${{ runner.temp }}/macos-release/
@@ -75,7 +75,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: YuTing-macOS
           path: release
@@ -94,7 +94,7 @@ jobs:
           else
             signing="$(cat release/macos-signing.txt)"
             gh release create "$tag" --repo "$REPO" --verify-tag --title "鱼听 $tag" \
-              --notes "macOS 14 或更新版本，支持 Apple 芯片与 Intel。macOS 签名状态：$signing。iOS 测试版通过 TestFlight 分发。" \
+              --notes "macOS 14 或更新版本，支持 Apple 芯片与 Intel。macOS 签名状态为 $signing。iOS 构建产物和 TestFlight 上传状态见 Actions。" \
               release/YuTing-macOS.zip release/YuTing-macOS.zip.sha256
           fi
 
@@ -102,7 +102,7 @@ jobs:
     needs: version
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Build for iOS devices without signing
@@ -116,7 +116,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" build
           ditto -c -k --keepParent "$RUNNER_TEMP/yuting-ios/Build/Products/Release-iphoneos/YuTing.app" \
             "$RUNNER_TEMP/YuTing-iOS-unsigned.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: YuTing-iOS-unsigned
           path: ${{ runner.temp }}/YuTing-iOS-unsigned.zip
