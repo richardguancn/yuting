@@ -21,6 +21,7 @@ struct LyricsPlayerView: View {
     @State private var playbackPositionVisible = true
     @State private var programmaticScrollGuardUntil: Date = .distantPast
     @State private var scrollGeneration = 0
+    @State private var ambientCoverThumb: UIImage?
 
     private var isDark: Bool {
         theme == .night
@@ -41,10 +42,6 @@ struct LyricsPlayerView: View {
         playbackPosition?.itemId != nil && (!followPlayback || !playbackPositionVisible)
     }
 
-    private var coverImage: UIImage? {
-        library.coverImage(for: book)
-    }
-
     var body: some View {
         ZStack {
             ambientBackground
@@ -58,18 +55,21 @@ struct LyricsPlayerView: View {
                 lyricsScrollArea
             }
         }
+        .task(id: "\(book.bookId)|\(book.coverImage ?? "")") {
+            ambientCoverThumb = await library.loadCoverThumbnailAsync(for: book, maxPixelSize: 160)
+        }
     }
 
     @ViewBuilder
     private var ambientBackground: some View {
         GeometryReader { geo in
             ZStack {
-                if let coverImage {
-                    Image(uiImage: coverImage)
+                if let thumb = ambientCoverThumb ?? library.cachedCoverImage(for: book) {
+                    Image(uiImage: thumb)
                         .resizable()
                         .scaledToFill()
                         .frame(width: geo.size.width, height: geo.size.height)
-                        .blur(radius: 56)
+                        .blur(radius: 42)
                         .scaleEffect(1.2)
                         .clipped()
                 } else {
@@ -118,22 +118,16 @@ struct LyricsPlayerView: View {
 
     private var trackHeader: some View {
         HStack(spacing: 12) {
-            if let coverImage {
-                Image(uiImage: coverImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 44, height: 58)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .shadow(color: .black.opacity(0.16), radius: 6, y: 3)
-            } else {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(BrandPalette.oceanTeal.opacity(0.22))
-                    .frame(width: 44, height: 58)
-                    .overlay {
-                        Image(systemName: "headphones")
-                            .foregroundStyle(BrandPalette.oceanTeal)
-                    }
-            }
+            BookCoverThumbnailView(
+                book: book,
+                library: library,
+                width: 44,
+                height: 58,
+                cornerRadius: 8,
+                placeholderIconSize: 18,
+                placeholderOpacity: 0.22,
+                showShadow: true
+            )
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(book.title)
@@ -254,23 +248,15 @@ struct LyricsPlayerView: View {
                 }
 
                 if shouldShowReturnButton {
-                    Button {
+                    PlaybackFollowBanner {
                         followPlayback = true
                         scrollToPlayback(using: proxy, animated: true)
-                    } label: {
-                        Label("回到正在听", systemImage: "location.fill")
-                            .font(.footnote.weight(.semibold))
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 9)
-                            .background(BrandPalette.clownfishOrange, in: Capsule())
-                            .foregroundStyle(.white)
-                            .shadow(color: .black.opacity(0.20), radius: 8, y: 3)
                     }
-                    .buttonStyle(.plain)
                     .padding(.trailing, 20)
                     .padding(.bottom, 16)
                 }
             }
+            .animation(.spring(response: 0.3, dampingFraction: 0.82), value: shouldShowReturnButton)
         }
     }
 
@@ -278,7 +264,7 @@ struct LyricsPlayerView: View {
     private func lyricChapter(_ chapter: ChapterMeta) -> some View {
         switch chapterCache.content(for: chapter) {
         case let .available(_, sentences) where !sentences.isEmpty:
-            let chapterHighlights = highlights.highlights.filter { $0.bookId == book.bookId && $0.chapterId == chapter.id }
+            let chapterHighlights = highlights.highlights(bookId: book.bookId, chapterId: chapter.id)
             ForEach(sentences) { sentence in
                 let position = BookReadingPosition(chapterId: chapter.id, itemId: sentence.id)
                 let highlightColor = chapterHighlights.first { $0.sentenceId == sentence.id }?.color
@@ -321,31 +307,36 @@ struct LyricsPlayerView: View {
         case nil:
             Color.clear.frame(height: 60)
                 .accessibilityHidden(true)
-                .task {
-                    chapterCache.load(chapter, bookId: book.bookId, library: library)
+                .task(id: chapter.alignmentFile) {
+                    await chapterCache.loadAsync(chapter, bookId: book.bookId, library: library)
                 }
         }
     }
 
     @ViewBuilder
     private func lyricRow(_ sentence: SentenceItem, at position: BookReadingPosition, highlightColor: HighlightColor?) -> some View {
-        if position == playbackPosition {
-            ActiveLyricRow(
-                bookId: book.bookId, bookTitle: book.title, chapterId: position.chapterId,
-                sentence: sentence, progress: player.progress, theme: theme,
-                showPinyin: showPinyin, isChildMode: isChildMode, highlightColor: highlightColor,
-                onTapSentence: { play($0, in: position.chapterId) },
-                onTapCharacter: { onTapCharacter?($0) }
-            )
-        } else {
-            StaticLyricRow(
-                bookId: book.bookId, bookTitle: book.title, chapterId: position.chapterId,
-                sentence: sentence, theme: theme,
-                showPinyin: showPinyin, isChildMode: isChildMode, highlightColor: highlightColor,
-                onTapSentence: { play($0, in: position.chapterId) },
-                onTapCharacter: { onTapCharacter?($0) }
-            )
+        let isActive = position == playbackPosition
+        Group {
+            if isActive {
+                ActiveLyricRow(
+                    bookId: book.bookId, bookTitle: book.title, chapterId: position.chapterId,
+                    sentence: sentence, progress: player.progress, theme: theme,
+                    showPinyin: showPinyin, isChildMode: isChildMode, highlightColor: highlightColor,
+                    onTapSentence: { play($0, in: position.chapterId) },
+                    onTapCharacter: { onTapCharacter?($0) }
+                )
+            } else {
+                StaticLyricRow(
+                    bookId: book.bookId, bookTitle: book.title, chapterId: position.chapterId,
+                    sentence: sentence, theme: theme,
+                    showPinyin: showPinyin, isChildMode: isChildMode, highlightColor: highlightColor,
+                    onTapSentence: { play($0, in: position.chapterId) },
+                    onTapCharacter: { onTapCharacter?($0) }
+                )
+                .equatable()
+            }
         }
+        .animation(.easeOut(duration: 0.22), value: isActive)
     }
 
     private func play(_ sentence: SentenceItem, in chapterId: String) {
@@ -387,7 +378,7 @@ struct LyricsPlayerView: View {
 }
 
 /// 非当前句静态低开销渲染。
-private struct StaticLyricRow: View {
+private struct StaticLyricRow: View, Equatable {
     let bookId: String
     let bookTitle: String
     let chapterId: String
@@ -398,6 +389,16 @@ private struct StaticLyricRow: View {
     let highlightColor: HighlightColor?
     let onTapSentence: (SentenceItem) -> Void
     let onTapCharacter: (CharacterTapPayload) -> Void
+
+    static nonisolated func == (lhs: StaticLyricRow, rhs: StaticLyricRow) -> Bool {
+        lhs.bookId == rhs.bookId
+            && lhs.chapterId == rhs.chapterId
+            && lhs.sentence == rhs.sentence
+            && lhs.theme == rhs.theme
+            && lhs.showPinyin == rhs.showPinyin
+            && lhs.isChildMode == rhs.isChildMode
+            && lhs.highlightColor == rhs.highlightColor
+    }
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {

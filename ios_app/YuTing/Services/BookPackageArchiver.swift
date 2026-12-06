@@ -11,65 +11,86 @@ enum BookPackageError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .noDownloadedChapters:
-            return "当前没有可打包的已离线章节。"
+            return String(localized: "当前没有可打包的已离线章节。")
         case .invalidMagicHeader:
-            return "不是有效的「鱼听」离线书籍包（.yutingbook）。"
+            return String(localized: "不是有效的「鱼听」离线书籍包（.yutingbook）。")
         case .unsupportedVersion(let ver):
-            return "离线包版本过新（v\(ver)），请升级「鱼听」后再导入。"
+            return String(localized: "离线包版本过新（v\(ver)），请升级「鱼听」后再导入。")
         case .unsafeRelativePath(let path):
-            return "离线包内包含不安全路径：\(path)"
+            return String(localized: "离线包内包含不安全路径：\(path)")
         case .missingManifest:
-            return "离线包缺少有效的 book.json 书籍清单。"
+            return String(localized: "离线包缺少有效的 book.json 书籍清单。")
         case .corruptedArchive:
-            return "离线包文件已损坏或不完整。"
+            return String(localized: "离线包文件已损坏或不完整。")
         }
     }
 }
 
-/// 纯 Swift 流式二进制打包/解包器，用于将整本书及音频打包为 `.yutingbook` 离线文件（零内存峰值压力）。
-/// 文件格式：Magic("YTBK", 4B) + Version(1B) + FileCount(UInt32 LE) + [PathLen(UInt16 LE) + UTF8Path + FileSize(UInt64 LE) + RawBytes]...
-enum BookPackageArchiver {
-    private static let magicBytes: [UInt8] = [0x59, 0x54, 0x42, 0x4B] // "YTBK"
-    private static let formatVersion: UInt8 = 1
-    private static let chunkSize = 1024 * 1024
+private struct ArchiveImageOnlyAlignment: Decodable {
+    struct Paragraph: Decodable {
+        let imageFile: String?
+        enum CodingKeys: String, CodingKey {
+            case imageFile = "image_file"
+        }
+    }
+    let paragraphs: [Paragraph]
+    var imageFiles: Set<String> { Set(paragraphs.compactMap(\.imageFile)) }
+}
 
+/// 纯 Swift 流式二进制打包/解包器，用于将整本书及音频打包为 `.yutingbook` 离线文件（零内存峰值压力）。
+enum BookPackageArchiver {
     static func collectExportEntries(
         book: BookManifest,
         chapterIds: Set<String>?,
         bookDirectory: URL
     ) throws -> [(relativePath: String, url: URL, size: UInt64)] {
         let fm = FileManager.default
-        var entries: [(String, URL, UInt64)] = []
+        var rawEntries: [ArchiveEntryDescriptor] = []
 
         let manifestURL = bookDirectory.appendingPathComponent("book.json")
         guard fm.fileExists(atPath: manifestURL.path) else {
             throw BookPackageError.missingManifest
         }
-        entries.append(("book.json", manifestURL, fileSize(at: manifestURL)))
+        rawEntries.append(ArchiveEntryDescriptor(relativePath: "book.json", url: manifestURL, size: fileSize(at: manifestURL)))
 
         if let cover = book.coverImage, !cover.isEmpty {
+            guard YuTingPathSafety.isSafeRelativePath(cover) else {
+                throw BookPackageError.unsafeRelativePath(cover)
+            }
             let coverURL = bookDirectory.appendingPathComponent(cover)
             if fm.fileExists(atPath: coverURL.path) {
-                entries.append((cover, coverURL, fileSize(at: coverURL)))
+                rawEntries.append(ArchiveEntryDescriptor(relativePath: cover, url: coverURL, size: fileSize(at: coverURL)))
             }
         }
 
         var chapterCount = 0
         var illustrations = Set<String>()
+        var seenAlignments = Set<String>()
+        let decoder = JSONDecoder()
+
         for chapter in book.chapters + (book.voiceVersions ?? []).flatMap(\.chapters) {
             if let chapterIds, !chapterIds.contains(chapter.id) { continue }
-            let audioURL = bookDirectory.appendingPathComponent(chapter.audioFile)
+            guard YuTingPathSafety.isSafeRelativePath(chapter.alignmentFile) else {
+                throw BookPackageError.unsafeRelativePath(chapter.alignmentFile)
+            }
             let alignURL = bookDirectory.appendingPathComponent(chapter.alignmentFile)
-            guard fm.fileExists(atPath: alignURL.path) else {
-                continue
-            }
+            guard fm.fileExists(atPath: alignURL.path) else { continue }
+
             chapterCount += 1
-            entries.append((chapter.alignmentFile, alignURL, fileSize(at: alignURL)))
-            if chapter.durationMs > 0, fm.fileExists(atPath: audioURL.path) {
-                entries.append((chapter.audioFile, audioURL, fileSize(at: audioURL)))
+            rawEntries.append(ArchiveEntryDescriptor(relativePath: chapter.alignmentFile, url: alignURL, size: fileSize(at: alignURL)))
+            if chapter.durationMs > 0 {
+                guard YuTingPathSafety.isSafeRelativePath(chapter.audioFile) else {
+                    throw BookPackageError.unsafeRelativePath(chapter.audioFile)
+                }
+                let audioURL = bookDirectory.appendingPathComponent(chapter.audioFile)
+                if fm.fileExists(atPath: audioURL.path) {
+                    rawEntries.append(ArchiveEntryDescriptor(relativePath: chapter.audioFile, url: audioURL, size: fileSize(at: audioURL)))
+                }
             }
-            let alignment = try JSONDecoder().decode(ChapterAlignment.self, from: Data(contentsOf: alignURL))
-            illustrations.formUnion(alignment.imageFiles)
+            if seenAlignments.insert(chapter.alignmentFile).inserted {
+                let alignment = try decoder.decode(ArchiveImageOnlyAlignment.self, from: Data(contentsOf: alignURL))
+                illustrations.formUnion(alignment.imageFiles)
+            }
         }
 
         if chapterCount == 0 {
@@ -79,9 +100,23 @@ enum BookPackageArchiver {
             guard ChapterAlignment.isImageFile(path) else { throw BookPackageError.unsafeRelativePath(path) }
             let image = bookDirectory.appendingPathComponent(path)
             guard fm.fileExists(atPath: image.path) else { throw BookPackageError.corruptedArchive }
-            entries.append((path, image, fileSize(at: image)))
+            rawEntries.append(ArchiveEntryDescriptor(relativePath: path, url: image, size: fileSize(at: image)))
         }
-        return entries
+
+        let unique = try mapCodecError {
+            try BookArchiveCodec.deduplicateAndValidateEntries(rawEntries)
+        }
+        return unique.map { ($0.relativePath, $0.url, $0.size) }
+    }
+
+    static func collectExportEntriesAsync(
+        book: BookManifest,
+        chapterIds: Set<String>?,
+        bookDirectory: URL
+    ) async throws -> [(relativePath: String, url: URL, size: UInt64)] {
+        try await Task.detached(priority: .userInitiated) {
+            try collectExportEntries(book: book, chapterIds: chapterIds, bookDirectory: bookDirectory)
+        }.value
     }
 
     static func exportPackage(
@@ -90,48 +125,18 @@ enum BookPackageArchiver {
         bookDirectory: URL,
         progress: @escaping @Sendable (Double) -> Void
     ) async throws -> URL {
-        let entries = try collectExportEntries(book: book, chapterIds: chapterIds, bookDirectory: bookDirectory)
-        let totalBytes = max(1, entries.reduce(UInt64(0)) { $0 + $1.size })
-
-        return try await Task.detached(priority: .userInitiated) {
+        try await Task.detached(priority: .userInitiated) {
+            let entries = try collectExportEntries(book: book, chapterIds: chapterIds, bookDirectory: bookDirectory)
             let fm = FileManager.default
             let exportDir = fm.temporaryDirectory.appendingPathComponent("YuTingExport", isDirectory: true)
             try? fm.createDirectory(at: exportDir, withIntermediateDirectories: true)
 
-            let safeTitle = sanitizeFilename(book.title)
+            let safeTitle = YuTingPathSafety.sanitizeFilename(book.title, fallback: "yuting_book")
             let outURL = exportDir.appendingPathComponent("\(safeTitle).yutingbook")
-            if fm.fileExists(atPath: outURL.path) {
-                try fm.removeItem(at: outURL)
+            let descriptors = entries.map { ArchiveEntryDescriptor(relativePath: $0.relativePath, url: $0.url, size: $0.size) }
+            try mapCodecError {
+                try BookArchiveCodec.writeArchive(entries: descriptors, to: outURL, progress: progress)
             }
-            fm.createFile(atPath: outURL.path, contents: nil)
-            let writer = try FileHandle(forWritingTo: outURL)
-            defer { try? writer.close() }
-
-            var header = Data(magicBytes)
-            header.append(formatVersion)
-            header.append(littleEndian: UInt32(entries.count))
-            try writer.write(contentsOf: header)
-
-            var writtenBytes: UInt64 = 0
-            for entry in entries {
-                let pathData = Data(entry.relativePath.utf8)
-                var meta = Data()
-                meta.append(littleEndian: UInt16(pathData.count))
-                meta.append(pathData)
-                meta.append(littleEndian: entry.size)
-                try writer.write(contentsOf: meta)
-
-                let reader = try FileHandle(forReadingFrom: entry.url)
-                defer { try? reader.close() }
-                while true {
-                    let chunk = try reader.read(upToCount: chunkSize) ?? Data()
-                    if chunk.isEmpty { break }
-                    try writer.write(contentsOf: chunk)
-                    writtenBytes += UInt64(chunk.count)
-                    progress(min(1.0, Double(writtenBytes) / Double(totalBytes)))
-                }
-            }
-            progress(1.0)
             return outURL
         }.value
     }
@@ -148,53 +153,18 @@ enum BookPackageArchiver {
             }
 
             let fm = FileManager.default
-            let totalSize = max(1, fileSize(at: sourceURL))
-            let reader = try FileHandle(forReadingFrom: sourceURL)
-            defer { try? reader.close() }
-
-            let header = try readExact(from: reader, count: 9)
-            guard Array(header.prefix(4)) == magicBytes else {
-                throw BookPackageError.invalidMagicHeader
-            }
-            let version = header[4]
-            guard version == formatVersion else {
-                throw BookPackageError.unsupportedVersion(version)
-            }
-            let fileCount = header.readUInt32LE(at: 5)
-
+            let totalSize = max(UInt64(1), fileSize(at: sourceURL))
             let stagingDir = fm.temporaryDirectory.appendingPathComponent("YuTingImport_\(UUID().uuidString)", isDirectory: true)
             try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: stagingDir) }
 
-            var readBytes: UInt64 = 9
-            for _ in 0..<fileCount {
-                let pathLenData = try readExact(from: reader, count: 2)
-                let pathLen = Int(pathLenData.readUInt16LE(at: 0))
-                let pathData = try readExact(from: reader, count: pathLen)
-                guard let relPath = String(data: pathData, encoding: .utf8),
-                      isSafeRelativePath(relPath) else {
-                    throw BookPackageError.unsafeRelativePath(String(data: pathData, encoding: .utf8) ?? "")
-                }
-
-                let sizeData = try readExact(from: reader, count: 8)
-                let fileLen = sizeData.readUInt64LE(at: 0)
-                readBytes += UInt64(2 + pathLen + 8)
-
-                let targetFile = stagingDir.appendingPathComponent(relPath)
-                try fm.createDirectory(at: targetFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-                fm.createFile(atPath: targetFile.path, contents: nil)
-                let writer = try FileHandle(forWritingTo: targetFile)
-                defer { try? writer.close() }
-
-                var remaining = fileLen
-                while remaining > 0 {
-                    let toRead = Int(min(UInt64(chunkSize), remaining))
-                    let chunk = try readExact(from: reader, count: toRead)
-                    try writer.write(contentsOf: chunk)
-                    remaining -= UInt64(chunk.count)
-                    readBytes += UInt64(chunk.count)
-                    progress(min(1.0, Double(readBytes) / Double(totalSize)))
-                }
+            try mapCodecError {
+                try BookArchiveCodec.extractArchive(
+                    from: sourceURL,
+                    to: stagingDir,
+                    totalArchiveBytes: totalSize,
+                    progress: progress
+                )
             }
 
             let manifestURL = stagingDir.appendingPathComponent("book.json")
@@ -204,39 +174,55 @@ enum BookPackageArchiver {
                 throw BookPackageError.missingManifest
             }
 
+            guard YuTingPathSafety.isValidBookId(manifest.bookId) else {
+                throw BookPackageError.unsafeRelativePath(manifest.bookId)
+            }
             let destBookDir = rootDirectory.appendingPathComponent(manifest.bookId, isDirectory: true)
-            try mergeDirectory(from: stagingDir, to: destBookDir)
+            guard YuTingPathSafety.isDescendant(destBookDir, ofRoot: rootDirectory) else {
+                throw BookPackageError.unsafeRelativePath(manifest.bookId)
+            }
+            try mergeDirectory(from: stagingDir, to: destBookDir, moveFromStaging: true)
             progress(1.0)
             return manifest
         }.value
     }
 
-    static func mergeDirectory(from sourceDir: URL, to destDir: URL) throws {
+    static func mergeDirectory(from sourceDir: URL, to destDir: URL, moveFromStaging: Bool = false) throws {
         let fm = FileManager.default
         let manifestURL = destDir.appendingPathComponent("book.json")
         let existing = (try? Data(contentsOf: manifestURL)).flatMap { try? JSONDecoder().decode(BookManifest.self, from: $0) }
         let manifestData = try Data(contentsOf: sourceDir.appendingPathComponent("book.json"))
         var manifest = try JSONDecoder().decode(BookManifest.self, from: manifestData)
+        guard YuTingPathSafety.isValidBookId(manifest.bookId) else {
+            throw BookPackageError.unsafeRelativePath(manifest.bookId)
+        }
         try fm.createDirectory(at: destDir, withIntermediateDirectories: true)
 
         guard let enumerator = fm.enumerator(
             at: sourceDir,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ) else {
             return
         }
 
-        let basePath = sourceDir.standardizedFileURL.path
+        let baseResolved = sourceDir.resolvingSymlinksInPath().standardizedFileURL.path
+        let basePrefix = baseResolved.hasSuffix("/") ? baseResolved : baseResolved + "/"
         while let itemURL = enumerator.nextObject() as? URL {
-            let values = try itemURL.resourceValues(forKeys: [.isDirectoryKey])
-            let itemPath = itemURL.standardizedFileURL.path
-            guard itemPath.hasPrefix(basePath) else { continue }
-            var rel = String(itemPath.dropFirst(basePath.count))
-            if rel.hasPrefix("/") { rel.removeFirst() }
-            guard rel != "book.json", isSafeRelativePath(rel) else { continue }
+            let values = try itemURL.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values.isSymbolicLink == true {
+                throw BookPackageError.unsafeRelativePath(itemURL.lastPathComponent)
+            }
+            let itemPath = itemURL.resolvingSymlinksInPath().standardizedFileURL.path
+            guard itemPath.hasPrefix(basePrefix) else { continue }
+            let rel = String(itemPath.dropFirst(basePrefix.count))
+            guard rel != "book.json", YuTingPathSafety.isSafeRelativePath(rel) else { continue }
 
             let targetURL = destDir.appendingPathComponent(rel, isDirectory: values.isDirectory ?? false)
+            guard YuTingPathSafety.isDescendant(targetURL, ofRoot: destDir) else {
+                throw BookPackageError.unsafeRelativePath(rel)
+            }
+
             if values.isDirectory == true {
                 try fm.createDirectory(at: targetURL, withIntermediateDirectories: true)
             } else {
@@ -244,9 +230,17 @@ enum BookPackageArchiver {
                 if fm.fileExists(atPath: targetURL.path) {
                     try fm.removeItem(at: targetURL)
                 }
-                try fm.copyItem(at: itemURL, to: targetURL)
+                if moveFromStaging {
+                    // 优先同卷 O(1) rename，跨卷时回退 copyItem
+                    if (try? fm.moveItem(at: itemURL, to: targetURL)) == nil {
+                        try fm.copyItem(at: itemURL, to: targetURL)
+                    }
+                } else {
+                    try fm.copyItem(at: itemURL, to: targetURL)
+                }
             }
         }
+
         if let existing, existing.voiceVersions?.isEmpty == false {
             manifest.preserveVoiceVersions(from: existing)
             try JSONEncoder().encode(manifest).write(to: manifestURL, options: .atomic)
@@ -256,65 +250,28 @@ enum BookPackageArchiver {
     }
 
     static func isSafeRelativePath(_ path: String) -> Bool {
-        guard !path.isEmpty, !path.hasPrefix("/"), !path.hasPrefix("\\") else { return false }
-        let components = path.split(separator: "/")
-        guard !components.isEmpty else { return false }
-        return !components.contains { $0 == ".." || $0 == "." }
+        YuTingPathSafety.isSafeRelativePath(path)
+    }
+
+    private static func mapCodecError<T>(_ block: () throws -> T) throws -> T {
+        do {
+            return try block()
+        } catch let err as BookArchiveCodecError {
+            switch err {
+            case .invalidMagicHeader:
+                throw BookPackageError.invalidMagicHeader
+            case .unsupportedVersion(let v):
+                throw BookPackageError.unsupportedVersion(v)
+            case .unsafeRelativePath(let p), .invalidBookId(let p), .duplicateRelativePath(let p):
+                throw BookPackageError.unsafeRelativePath(p)
+            default:
+                throw BookPackageError.corruptedArchive
+            }
+        }
     }
 
     private static func fileSize(at url: URL) -> UInt64 {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         return (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
-    }
-
-    private static func readExact(from handle: FileHandle, count: Int) throws -> Data {
-        if count == 0 { return Data() }
-        var collected = Data()
-        collected.reserveCapacity(count)
-        while collected.count < count {
-            let chunk = try handle.read(upToCount: count - collected.count) ?? Data()
-            if chunk.isEmpty {
-                throw BookPackageError.corruptedArchive
-            }
-            collected.append(chunk)
-        }
-        return collected
-    }
-
-    private static func sanitizeFilename(_ name: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/\\?%*|\"<>:")
-        let cleaned = name.components(separatedBy: invalid).joined(separator: "_")
-        return cleaned.isEmpty ? "yuting_book" : cleaned
-    }
-}
-
-private extension Data {
-    mutating func append<T: FixedWidthInteger>(littleEndian value: T) {
-        var v = value.littleEndian
-        Swift.withUnsafeBytes(of: &v) { append(contentsOf: $0) }
-    }
-
-    func readUInt16LE(at offset: Int) -> UInt16 {
-        var value: UInt16 = 0
-        _ = Swift.withUnsafeMutableBytes(of: &value) { dst in
-            copyBytes(to: dst, from: offset..<(offset + 2))
-        }
-        return UInt16(littleEndian: value)
-    }
-
-    func readUInt32LE(at offset: Int) -> UInt32 {
-        var value: UInt32 = 0
-        _ = Swift.withUnsafeMutableBytes(of: &value) { dst in
-            copyBytes(to: dst, from: offset..<(offset + 4))
-        }
-        return UInt32(littleEndian: value)
-    }
-
-    func readUInt64LE(at offset: Int) -> UInt64 {
-        var value: UInt64 = 0
-        _ = Swift.withUnsafeMutableBytes(of: &value) { dst in
-            copyBytes(to: dst, from: offset..<(offset + 8))
-        }
-        return UInt64(littleEndian: value)
     }
 }

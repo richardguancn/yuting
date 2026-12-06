@@ -41,7 +41,8 @@ struct LANAudioDownload: Sendable {
     func fetch(progress: @escaping @Sendable (Int64) -> Void) async throws {
         let fm = FileManager.default
         let installed = readVersion(installedVersion)
-        let expected = entityTag.map { Version(source: source, tag: $0) }
+        let normalizedExpectedTag = HTTPByteRangeParser.extractETagToken(entityTag).map { "\"\($0)\"" } ?? entityTag
+        let expected = normalizedExpectedTag.map { Version(source: source, tag: $0) }
         if size(of: destination) == byteCount,
            expected == nil ? (installed == nil || installed?.source == source) : installed == expected {
             progress(byteCount)
@@ -68,8 +69,11 @@ struct LANAudioDownload: Sendable {
                         request.setValue(checkpoint?.tag, forHTTPHeaderField: "If-Range")
                     }
                     let transfer = AudioFileTransfer(
-                        byteCount: byteCount, offset: resumeOffset, expectedTag: entityTag,
-                        resumeTag: checkpoint?.tag, progress: progress
+                        byteCount: byteCount,
+                        offset: resumeOffset,
+                        expectedTag: normalizedExpectedTag,
+                        resumeTag: checkpoint?.tag,
+                        progress: progress
                     ) { responseTag, append in
                         if !append {
                             let fm = FileManager.default
@@ -83,7 +87,7 @@ struct LANAudioDownload: Sendable {
                 }
                 try Task.checkCancellation()
                 guard size(of: partial) == byteCount else { throw URLError(.networkConnectionLost) }
-                try saveVersion(nil, at: installedVersion)
+                // 原子安装：先将新音频原子 rename 替换目标，再立即原子覆写 .lan.json（绝不先删旧 .lan.json 留无标记空窗）
                 guard rename(partial.path, destination.path) == 0 else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
@@ -102,7 +106,59 @@ struct LANAudioDownload: Sendable {
     }
 }
 
-private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class SharedTransferSessionHub: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    static let shared = SharedTransferSessionHub()
+
+    private let lock = NSLock()
+    private var handlers: [Int: AudioFileTransfer] = [:]
+    private lazy var session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 3600
+        config.allowsCellularAccess = false
+        config.httpMaximumConnectionsPerHost = 6
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    func startTask(with request: URLRequest, handler: AudioFileTransfer) -> URLSessionDataTask {
+        let task = session.dataTask(with: request)
+        lock.lock()
+        handlers[task.taskIdentifier] = handler
+        lock.unlock()
+        task.resume()
+        return task
+    }
+
+    func unregister(taskIdentifier: Int) {
+        lock.lock()
+        handlers.removeValue(forKey: taskIdentifier)
+        lock.unlock()
+    }
+
+    private func handler(for task: URLSessionTask) -> AudioFileTransfer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return handlers[task.taskIdentifier]
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+        handler(for: dataTask)?.handleResponse(response, completionHandler: completionHandler)
+            ?? completionHandler(.cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        handler(for: dataTask)?.handleData(data, task: dataTask)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let h = handler(for: task)
+        unregister(taskIdentifier: task.taskIdentifier)
+        h?.handleCompletion(error: error)
+    }
+}
+
+private final class AudioFileTransfer: @unchecked Sendable {
     private let byteCount: Int64
     private let offset: Int64
     private let expectedTag: String?
@@ -115,7 +171,6 @@ private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchec
     private var cancelled = false
     private var completion: CheckedContinuation<String?, Error>?
 
-    // URLSession invokes these callbacks serially on its delegate queue.
     private var file: FileHandle?
     private var received: Int64 = 0
     private var tag: String?
@@ -137,20 +192,21 @@ private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchec
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 lock.lock()
-                defer { lock.unlock() }
                 guard !cancelled else {
+                    lock.unlock()
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                let config = URLSessionConfiguration.ephemeral
-                config.timeoutIntervalForRequest = 25
-                config.timeoutIntervalForResource = 3600
-                config.allowsCellularAccess = false
-                let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-                let task = session.dataTask(with: request)
                 self.completion = continuation
-                self.task = task
-                task.resume()
+                lock.unlock()
+                let startedTask = SharedTransferSessionHub.shared.startTask(with: request, handler: self)
+                lock.lock()
+                self.task = startedTask
+                let shouldCancelNow = self.cancelled
+                lock.unlock()
+                if shouldCancelNow {
+                    startedTask.cancel()
+                }
             }
         } onCancel: {
             self.lock.lock()
@@ -161,20 +217,20 @@ private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchec
         }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+    func handleResponse(_ response: URLResponse, completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         do {
             guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-            let responseTag = http.value(forHTTPHeaderField: "ETag").flatMap { value in
-                value.hasPrefix("\"") && value.hasSuffix("\"") ? value : nil
-            }
+            // 支持强 ETag 与弱 ETag（如 W/"..."）
+            let rawETag = http.value(forHTTPHeaderField: "ETag")
+            let normalizedResponseTag = HTTPByteRangeParser.extractETagToken(rawETag).map { "\"\($0)\"" }
             let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
             let append = http.statusCode == 206 && offset > 0
-            guard encoding == "identity", expectedTag == nil || expectedTag == responseTag else {
+            guard encoding == "identity", expectedTag == nil || expectedTag == normalizedResponseTag else {
                 throw URLError(.badServerResponse)
             }
             if append {
-                guard responseTag != nil, responseTag == resumeTag,
+                guard normalizedResponseTag != nil,
+                      normalizedResponseTag == resumeTag,
                       http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(byteCount - 1)/\(byteCount)",
                       response.expectedContentLength == byteCount - offset else {
                     throw URLError(.badServerResponse)
@@ -185,8 +241,8 @@ private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchec
                     throw URLError(.badServerResponse)
                 }
             }
-            tag = responseTag
-            let output = try openFile(responseTag, append)
+            tag = normalizedResponseTag
+            let output = try openFile(normalizedResponseTag, append)
             file = output
             guard try output.seekToEnd() == UInt64(received) else { throw URLError(.cannotWriteToFile) }
             progress(received)
@@ -197,7 +253,7 @@ private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchec
         }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    func handleData(_ data: Data, task: URLSessionDataTask) {
         guard let file, failure == nil else { return }
         do {
             guard Int64(data.count) <= byteCount - received else { throw URLError(.badServerResponse) }
@@ -210,12 +266,11 @@ private final class AudioFileTransfer: NSObject, URLSessionDataDelegate, @unchec
             }
         } catch {
             failure = error
-            dataTask.cancel()
+            task.cancel()
         }
     }
 
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        defer { session.finishTasksAndInvalidate() }
+    func handleCompletion(error: Error?) {
         do { try file?.close() } catch { failure = failure ?? error }
         file = nil
         lock.lock()

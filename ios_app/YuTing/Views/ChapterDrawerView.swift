@@ -51,7 +51,7 @@ struct ChapterDrawerView: View {
                     highlightsList
                 }
             }
-            .navigationTitle((selectedTab == .chapters || isChildMode) ? "目录" : "本书划线")
+            .navigationTitle((selectedTab == .chapters || isChildMode) ? String(localized: "目录") : String(localized: "本书划线"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -70,7 +70,7 @@ struct ChapterDrawerView: View {
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
-                            Text(isBookFinished ? "全书已听完" : "已听完 \(completedCount)/\(book.chapters.count) 章")
+                            Text(isBookFinished ? String(localized: "全书已听完") : String(localized: "已听完 \(completedCount)/\(book.chapters.count) 章"))
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(isBookFinished ? BrandPalette.clownfishOrange : .primary)
                             Text("播完最后一章或手动标记后将显示完读徽章")
@@ -78,7 +78,7 @@ struct ChapterDrawerView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button(isBookFinished ? "取消完读" : "标为已听完") {
+                        Button(isBookFinished ? String(localized: "取消完读") : String(localized: "标为已听完")) {
                             stats.toggleBookFinished(book: book)
                         }
                         .font(.caption.weight(.semibold))
@@ -108,59 +108,34 @@ struct ChapterDrawerView: View {
     private var highlightsList: some View {
         Group {
             if bookHighlights.isEmpty {
-                VStack(spacing: 12) {
-                    Image(systemName: "highlighter")
-                        .font(.system(size: 40))
-                        .foregroundStyle(.secondary.opacity(0.6))
-                    Text("这本书还没有划线")
-                        .font(.headline)
-                    Text("阅读正文时长按任意句子即可划线、写想法或生成精美书摘分享卡。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 36)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyStatePlaceholder(
+                    systemImage: "highlighter",
+                    iconSize: 40,
+                    iconColor: .secondary.opacity(0.6),
+                    title: String(localized: "这本书还没有划线"),
+                    subtitle: String(localized: "阅读正文时长按任意句子即可划线、写想法或生成精美书摘分享卡。")
+                )
                 .background(Color(uiColor: .systemGroupedBackground))
             } else {
                 List {
                     ForEach(bookHighlights) { item in
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(alignment: .top, spacing: 10) {
-                                RoundedRectangle(cornerRadius: 2)
-                                    .fill(item.color.swatchColor)
-                                    .frame(width: 3.5)
-
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(item.quoteText)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.primary)
-                                        .lineSpacing(4)
-
-                                    if let note = item.note, !note.isEmpty {
-                                        Text("想法：\(note)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    HStack {
-                                        Text("\(item.chapterTitle) · \(TimeFormatter.string(fromMs: item.audioStartMs))")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                        Spacer()
-                                        Button {
-                                            onShareHighlight(item)
-                                        } label: {
-                                            Label("分享", systemImage: "square.and.arrow.up")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(BrandPalette.clownfishOrange)
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
+                        HighlightItemRow(
+                            item: item,
+                            subtitle: "\(item.chapterTitle) · \(TimeFormatter.string(fromMs: item.audioStartMs))",
+                            noteBackground: false
+                        ) {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    onShareHighlight(item)
+                                } label: {
+                                    Label("分享", systemImage: "square.and.arrow.up")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(BrandPalette.clownfishOrange)
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
-                        .padding(.vertical, 4)
                         .contentShape(Rectangle())
                         .onTapGesture {
                             onSelectHighlight(item)
@@ -210,7 +185,7 @@ struct ChapterDrawerView: View {
                         .foregroundStyle(readable ? (isCurrent ? BrandPalette.clownfishOrange : .primary) : .secondary)
                         .lineLimit(2)
 
-                    Text(downloaded ? TimeFormatter.durationSummary(ms: ch.durationMs) + " · \(ch.sentenceCount) 句" : (readable ? "可阅读" : "未下载"))
+                    Text(downloaded ? String(localized: "\(TimeFormatter.durationSummary(ms: ch.durationMs)) · \(ch.sentenceCount) 句") : (readable ? String(localized: "可阅读") : String(localized: "未下载")))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

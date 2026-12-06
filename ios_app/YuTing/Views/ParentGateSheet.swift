@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 家长防误触验证弹窗：随机生成乘法口算题，防止一年级小朋友误退出儿童模式。
+/// 家长防误触验证弹窗：随机生成乘法口算题，连续答错 3 次自动冷却 3 秒防连点蒙猜。
 struct ParentGateSheet: View {
     let onVerified: () -> Void
 
@@ -9,6 +9,8 @@ struct ParentGateSheet: View {
     @State private var factorB: Int = 8
     @State private var options: [Int] = [48, 54, 56, 63]
     @State private var errorHint: String?
+    @State private var wrongAttempts: Int = 0
+    @State private var isCoolingDown: Bool = false
 
     var body: some View {
         AppNavigationView {
@@ -37,22 +39,20 @@ struct ParentGateSheet: View {
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                     ForEach(options, id: \.self) { val in
                         Button {
-                            if val == factorA * factorB {
-                                dismiss()
-                                onVerified()
-                            } else {
-                                errorHint = "答案不对哦，请再试一题"
-                                regenerateQuestion()
-                            }
+                            handleSelection(val)
                         } label: {
                             Text("\(val)")
                                 .font(.title2.weight(.bold).monospacedDigit())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 16)
-                                .background(BrandPalette.oceanTeal.opacity(0.12), in: RoundedRectangle(cornerRadius: 14))
-                                .foregroundStyle(BrandPalette.oceanTeal)
+                                .background(
+                                    BrandPalette.oceanTeal.opacity(isCoolingDown ? 0.06 : 0.12),
+                                    in: RoundedRectangle(cornerRadius: 14)
+                                )
+                                .foregroundStyle(isCoolingDown ? .secondary : BrandPalette.oceanTeal)
                         }
                         .buttonStyle(.plain)
+                        .disabled(isCoolingDown)
                     }
                 }
                 .padding(.horizontal, 8)
@@ -77,6 +77,35 @@ struct ParentGateSheet: View {
             }
         }
         .appSheetHeight(allowsLarge: false)
+    }
+
+    private func handleSelection(_ val: Int) {
+        guard !isCoolingDown else { return }
+        if val == factorA * factorB {
+            dismiss()
+            DispatchQueue.main.async {
+                onVerified()
+            }
+            return
+        }
+
+        wrongAttempts += 1
+        if wrongAttempts >= 3 {
+            wrongAttempts = 0
+            isCoolingDown = true
+            errorHint = String(localized: "连续答错次数过多，请稍候 3 秒再试")
+            Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                await MainActor.run {
+                    isCoolingDown = false
+                    errorHint = nil
+                    regenerateQuestion()
+                }
+            }
+        } else {
+            errorHint = String(localized: "答案不对哦，请再试一题")
+            regenerateQuestion()
+        }
     }
 
     private func regenerateQuestion() {

@@ -1,25 +1,27 @@
 from __future__ import annotations
 
+import html
 import json
 from pathlib import Path
 
+from .i18n import get_language, t
 from .preset_voices import PRESET_VOICE_LABELS
 
 
 LEGACY_VOICE_SAMPLES = {
-    "sample_01_cloned_kato.m4a": "作者原声试听",
-    "sample_01_cloned_author.m4a": "作者原声试听",
-    "sample_02_custom_scholar.m4a": "预设音色试听",
-    "sample_03_cosyvoice3_rl.m4a": "CosyVoice 3 RL 作者音色",
-    "sample_03_polyphone_check.m4a": "多音字纠偏专项验证样片",
+    "sample_01_cloned_kato.m4a": "preview.sample_author_voice",
+    "sample_01_cloned_author.m4a": "preview.sample_author_voice",
+    "sample_02_custom_scholar.m4a": "preview.sample_preset_voice",
+    "sample_03_cosyvoice3_rl.m4a": "preview.sample_cosyvoice3_rl",
+    "sample_03_polyphone_check.m4a": "preview.sample_polyphone_check",
 }
 
 PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
-<html lang="zh-CN">
+<html lang="__HTML_LANG__">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>有声书边听边看预览</title>
+  <title>__PAGE_TITLE__</title>
   <link rel="icon" href="data:," />
   <style>
     :root {
@@ -169,15 +171,15 @@ PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
 <body>
   <aside>
     <div class="book-head">
-      <img id="cover" alt="封面" />
+      <img id="cover" alt="__COVER_ALT__" />
       <div>
-        <div class="book-title" id="bookTitle">加载中...</div>
+        <div class="book-title" id="bookTitle">__LOADING__</div>
         <div class="book-author" id="bookAuthor"></div>
       </div>
     </div>
     <div class="chapter-list" id="chapterList"></div>
     <div class="samples-box" id="samplesBox" style="display:none;">
-      <div style="font-weight:600;color:#22201d;margin-bottom:6px;">音色对比试听样本</div>
+      <div style="font-weight:600;color:#22201d;margin-bottom:6px;">__VOICE_SAMPLES_TITLE__</div>
       <div id="samplesList"></div>
     </div>
   </aside>
@@ -190,14 +192,15 @@ PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
         <button class="rate-btn" data-rate="1.5">1.5x</button>
         <button class="rate-btn" data-rate="2">2.0x</button>
       </div>
-      <label class="status-tip"><input type="checkbox" id="autoScroll" checked /> 自动跟随滚动</label>
+      <label class="status-tip"><input type="checkbox" id="autoScroll" checked /> __AUTO_SCROLL__</label>
     </header>
     <div class="reader" id="reader">
-      <div class="reader-inner" id="readerInner">请选择左侧章节开始阅读。</div>
+      <div class="reader-inner" id="readerInner">__SELECT_CHAPTER_PROMPT__</div>
     </div>
   </main>
 
   <script>
+    const I18N = __PREVIEW_I18N__;
     const player = document.getElementById("player");
     const chapterList = document.getElementById("chapterList");
     const readerInner = document.getElementById("readerInner");
@@ -206,7 +209,7 @@ PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
     let activeId = null;
 
     function fmtDur(ms) {
-      if (!ms) return "未合成";
+      if (!ms) return I18N.unsynthesized;
       const s = Math.round(ms / 1000);
       const m = Math.floor(s / 60);
       const r = s % 60;
@@ -242,13 +245,13 @@ PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
           const image = document.createElement("img");
           image.className = "book-image";
           image.src = p.image_file;
-          image.alt = p.image_alt || "插图";
+          image.alt = p.image_alt || I18N.illustrationAlt;
           image.loading = "lazy";
           if (p.pdf_page) {
             const details = document.createElement("details");
             details.className = "para original-page";
             const label = document.createElement("summary");
-            label.textContent = `查看第 ${p.pdf_page} 页原图`;
+            label.textContent = I18N.viewOriginalPage.replace("{page}", String(p.pdf_page));
             details.append(label, image);
             readerInner.appendChild(details);
           } else {
@@ -265,7 +268,7 @@ PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
           span.id = `s-${s.id}`;
           span.textContent = s.display_text + " ";
           if (ch.duration_ms) {
-            span.title = `[${s.prosody.label}] 点击从此处播放`;
+            span.title = `[${s.prosody.label}] ${I18N.clickToPlay}`;
             span.addEventListener("click", () => {
               player.currentTime = s.start_ms / 1000;
               player.play();
@@ -347,13 +350,32 @@ PREVIEW_HTML_TEMPLATE = r"""<!doctype html>
 
 def write_preview_html(book_dir: Path) -> Path:
     out = book_dir / "preview.html"
-    labels = {f"preset_{speaker}.m4a": label for speaker, label in PRESET_VOICE_LABELS.items()}
-    labels.update(LEGACY_VOICE_SAMPLES)
+    labels = {f"preset_{speaker}.m4a": t(f"preset_voice.{speaker}") for speaker in PRESET_VOICE_LABELS}
+    labels.update({filename: t(key) for filename, key in LEGACY_VOICE_SAMPLES.items()})
     samples = [
         {"label": label, "file": f"voice_samples/{filename}"}
         for filename, label in labels.items()
         if (book_dir / "voice_samples" / filename).is_file()
     ]
-    html = PREVIEW_HTML_TEMPLATE.replace("__VOICE_SAMPLES__", json.dumps(samples, ensure_ascii=False))
-    out.write_text(html, encoding="utf-8")
+    js_i18n = {
+        "unsynthesized": t("preview.unsynthesized"),
+        "illustrationAlt": t("preview.illustration_alt"),
+        "viewOriginalPage": t("preview.view_original_page"),
+        "clickToPlay": t("preview.click_to_play"),
+    }
+    replacements = {
+        "__HTML_LANG__": html.escape(get_language(), quote=True),
+        "__PAGE_TITLE__": html.escape(t("preview.page_title")),
+        "__COVER_ALT__": html.escape(t("preview.cover_alt"), quote=True),
+        "__LOADING__": html.escape(t("preview.loading")),
+        "__VOICE_SAMPLES_TITLE__": html.escape(t("preview.voice_samples_title")),
+        "__AUTO_SCROLL__": html.escape(t("preview.auto_scroll")),
+        "__SELECT_CHAPTER_PROMPT__": html.escape(t("preview.select_chapter_prompt")),
+        "__PREVIEW_I18N__": json.dumps(js_i18n, ensure_ascii=False).replace("</", "<\\/"),
+        "__VOICE_SAMPLES__": json.dumps(samples, ensure_ascii=False).replace("</", "<\\/"),
+    }
+    rendered = PREVIEW_HTML_TEMPLATE
+    for placeholder, value in replacements.items():
+        rendered = rendered.replace(placeholder, value)
+    out.write_text(rendered, encoding="utf-8")
     return out

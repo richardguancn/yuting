@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Optional
 
 from .audio_packager import write_json_atomically
+from .i18n import t
 from .epub_parser import (
     extract_epub_context,
     is_author_bio_title,
@@ -269,7 +270,7 @@ def _call_openai_compatible_llm(
         if isinstance(parsed, dict):
             return parsed
     except Exception as exc:
-        print(f"[intro] LLM 接口调用失败，使用可核实的书籍资料：{exc}", flush=True)
+        print(t("intro.llm_failed", exc=exc), flush=True)
     return None
 
 
@@ -376,18 +377,18 @@ def generate_book_intros(
             )
     update_overview = force or not overview_path.exists()
     if not update_author and not update_overview:
-        print(f"[intro] 已存在导读脚本，跳过生成：{book_dir.name}", flush=True)
+        print(t("intro.skip_existing", name=book_dir.name), flush=True)
         return author_path, overview_path, []
 
     context["author_bio_text"] = _book_author_bio(context)
     wiki_info: dict = {}
     if context["author_bio_text"]:
-        print(f"[intro] 使用《{context['title']}》随书作者资料。", flush=True)
+        print(t("intro.using_book_bio", title=context["title"]), flush=True)
     elif update_author:
-        print(f"[intro] 正在核对《{context['title']}》作者（{context['author']}）的公开资料...", flush=True)
+        print(t("intro.checking_public_bio", title=context["title"], author=context["author"]), flush=True)
         wiki_info = fetch_wikipedia_author_info(context["author"], context["title"])
         if not wiki_info["summaries"]:
-            print("[intro] 未找到可核实的作者履历，简介仅使用书内可确认的信息。", flush=True)
+            print(t("intro.no_verified_bio"), flush=True)
     sources: list[str] = list(wiki_info.get("sources") or [])
     if context.get("author_bio_text"):
         sources.append(f"《{context['title']}》随书作者介绍")
@@ -398,7 +399,7 @@ def generate_book_intros(
 
     generated = None
     if llm_base_url.strip() and llm_model.strip():
-        print(f"[intro] 正在调用大模型（{llm_model.strip()}）生成播音级导读文稿...", flush=True)
+        print(t("intro.calling_llm", model=llm_model.strip()), flush=True)
         generated = _call_openai_compatible_llm(
             base_url=llm_base_url,
             api_key=llm_api_key,
@@ -457,5 +458,5 @@ def generate_book_intros(
     if update_overview:
         write_json_atomically(overview_path, overview_doc)
         written.append(overview_path.name)
-    print(f"[intro] 导读已写入：{', '.join(written)}", flush=True)
+    print(t("intro.written", files=", ".join(written)), flush=True)
     return author_path, overview_path, sources

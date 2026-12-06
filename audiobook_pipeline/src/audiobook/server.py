@@ -15,6 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+from .i18n import t
+
 _CLIENT_DISCONNECT_ERRORS = (
     BrokenPipeError,
     ConnectionResetError,
@@ -369,14 +371,14 @@ def run_server(audiobooks_dir: Path, host: str = "0.0.0.0", port: int = 8765) ->
     server = QuietThreadingHTTPServer((host, port), handler)
     candidates = _list_physical_lan_ips()
     local_ip = candidates[0][1] if candidates else detect_local_ip()
-    print(f"鱼听（YuTing）Mac 局域网书库服务已启动：", flush=True)
-    print(f"  书库目录：{resolved}", flush=True)
-    print(f"  本机地址：http://127.0.0.1:{port}", flush=True)
-    print(f"  手机连接：http://{local_ip}:{port}", flush=True)
+    print(t("server.started"), flush=True)
+    print(t("server.dir", path=resolved), flush=True)
+    print(t("server.local_url", port=port), flush=True)
+    print(t("server.lan_url", ip=local_ip, port=port), flush=True)
     if len(candidates) > 1:
-        backups = "、".join(f"http://{ip}:{port} ({iface})" for iface, ip in candidates[1:])
-        print(f"  备用地址：{backups}", flush=True)
-    print("按 Ctrl+C 停止服务。", flush=True)
+        backups = ", ".join(f"http://{ip}:{port} ({iface})" for iface, ip in candidates[1:])
+        print(t("server.backup_urls", urls=backups), flush=True)
+    print(t("server.ctrl_c"), flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

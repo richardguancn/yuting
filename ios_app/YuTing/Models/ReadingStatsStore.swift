@@ -20,7 +20,7 @@ struct DailyListeningPoint: Identifiable, Equatable {
     let isToday: Bool
 }
 
-private struct StatsSnapshot: Codable {
+private struct StatsSnapshot: Codable, Sendable {
     var dailySeconds: [String: Int]
     var bookStats: [String: BookListeningStat]
 }
@@ -30,9 +30,12 @@ final class ReadingStatsStore: ObservableObject {
     @Published private(set) var dailySeconds: [String: Int] = [:]
     @Published private(set) var bookStats: [String: BookListeningStat] = [:]
 
-    private let fileURL: URL
-    private var lastFlushDate: Date = .distantPast
+    private let fileStore = JSONFileStore<StatsSnapshot>(fileName: "stats.json", debounceSeconds: 0.3)
     private var isDirty = false
+    // 缓冲秒级听书时长，避免每秒修改 @Published 字典击穿 ReaderView/BookshelfView 引发全树重绘
+    private var bufferedDailySeconds: [String: Int] = [:]
+    private var bufferedBookSeconds: [String: (book: BookManifest, seconds: Int)] = [:]
+    private var lastUICommitDate: Date = .distantPast
 
     private static let dayFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -45,17 +48,16 @@ final class ReadingStatsStore: ObservableObject {
     private static let shortDayFormatter: DateFormatter = {
         let df = DateFormatter()
         df.calendar = Calendar(identifier: .gregorian)
-        df.locale = Locale(identifier: "zh_CN")
-        df.dateFormat = "M/d"
+        df.locale = Locale.current
+        df.setLocalizedDateFormatFromTemplate("Md")
         return df
     }()
 
     init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dataDir = docs.appendingPathComponent("YuTingData", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        self.fileURL = dataDir.appendingPathComponent("stats.json")
-        load()
+        if let decoded = fileStore.loadSync() {
+            dailySeconds = decoded.dailySeconds
+            bookStats = decoded.bookStats
+        }
     }
 
     var totalListenedSeconds: Int {
@@ -103,7 +105,7 @@ final class ReadingStatsStore: ObservableObject {
         return (0..<count).reversed().compactMap { offset in
             guard let date = calendar.date(byAdding: .day, value: -offset, to: today) else { return nil }
             let key = Self.dayFormatter.string(from: date)
-            let label = key == todayKey ? "今天" : Self.shortDayFormatter.string(from: date)
+            let label = key == todayKey ? String(localized: "今天") : Self.shortDayFormatter.string(from: date)
             return DailyListeningPoint(
                 id: key,
                 label: label,
@@ -117,36 +119,44 @@ final class ReadingStatsStore: ObservableObject {
         guard seconds > 0 else { return }
         let now = Date()
         let todayKey = Self.dayFormatter.string(from: now)
-        dailySeconds[todayKey, default: 0] += seconds
-
-        var entry = bookStats[book.bookId] ?? BookListeningStat(
-            bookId: book.bookId,
-            bookTitle: book.title,
-            bookAuthor: book.author,
-            totalListenedSeconds: 0,
-            completedChapterIds: [],
-            isFinished: false,
-            finishedAt: nil,
-            completedCount: 0,
-            firstListenedAt: now,
-            lastListenedAt: now
-        )
-        entry.bookTitle = book.title
-        entry.bookAuthor = book.author
-        entry.totalListenedSeconds += seconds
-        if entry.firstListenedAt == nil {
-            entry.firstListenedAt = now
-        }
-        entry.lastListenedAt = now
-        bookStats[book.bookId] = entry
-
+        bufferedDailySeconds[todayKey, default: 0] += seconds
+        let prev = bufferedBookSeconds[book.bookId]?.seconds ?? 0
+        bufferedBookSeconds[book.bookId] = (book, prev + seconds)
         isDirty = true
-        if now.timeIntervalSince(lastFlushDate) >= 10 {
-            flush()
+
+        // 播放稳态每 60 秒批量发布一次到 @Published，完全消除每秒重绘风暴
+        if now.timeIntervalSince(lastUICommitDate) >= 60 {
+            commitBufferedSeconds(now: now)
+            fileStore.scheduleSave(StatsSnapshot(dailySeconds: dailySeconds, bookStats: bookStats))
         }
     }
 
-    /// 标记章节已完成；若达成整书完读条件且此前未完读，返回 true。
+    /// 供统计页打开、暂停或切章时立即把缓冲的秒数同步至 UI。
+    func commitPendingToUI() {
+        guard !bufferedDailySeconds.isEmpty || !bufferedBookSeconds.isEmpty else { return }
+        commitBufferedSeconds(now: Date())
+    }
+
+    private func commitBufferedSeconds(now: Date) {
+        if !bufferedDailySeconds.isEmpty {
+            for (day, sec) in bufferedDailySeconds {
+                dailySeconds[day, default: 0] += sec
+            }
+            bufferedDailySeconds.removeAll(keepingCapacity: true)
+        }
+        if !bufferedBookSeconds.isEmpty {
+            for (bookId, item) in bufferedBookSeconds {
+                var entry = statOrCreate(for: item.book, now: now)
+                entry.totalListenedSeconds += item.seconds
+                entry.lastListenedAt = now
+                bookStats[bookId] = entry
+            }
+            bufferedBookSeconds.removeAll(keepingCapacity: true)
+        }
+        lastUICommitDate = now
+    }
+
+    /// 标记章节已完成；仅当全书所有章节均已完成时才标记整书完读，杜绝单章/部分章误判。
     @discardableResult
     func markChapterCompleted(
         book: BookManifest,
@@ -155,42 +165,25 @@ final class ReadingStatsStore: ObservableObject {
         isLastChapter: Bool
     ) -> Bool {
         let now = Date()
-        var entry = bookStats[book.bookId] ?? BookListeningStat(
-            bookId: book.bookId,
-            bookTitle: book.title,
-            bookAuthor: book.author,
-            totalListenedSeconds: 0,
-            completedChapterIds: [],
-            isFinished: false,
-            finishedAt: nil,
-            completedCount: 0,
-            firstListenedAt: now,
-            lastListenedAt: now
-        )
-        entry.bookTitle = book.title
-        entry.bookAuthor = book.author
+        commitBufferedSeconds(now: now)
+        var entry = statOrCreate(for: book, now: now)
         entry.completedChapterIds.insert(chapterId)
-        if entry.firstListenedAt == nil {
-            entry.firstListenedAt = now
-        }
         entry.lastListenedAt = now
 
-        let allBookChapterIds = Set(book.chapters.map(\.id))
-        let completedAllChapters = !allBookChapterIds.isEmpty && allBookChapterIds.isSubset(of: entry.completedChapterIds)
-        let completedAllDownloaded = !downloadedChapterIds.isEmpty
-            && downloadedChapterIds.isSubset(of: entry.completedChapterIds)
-            && isLastChapter
+        let eval = YuTingCompletionRules.evaluate(
+            allChapterIds: book.chapters.map(\.id),
+            completedChapterIds: entry.completedChapterIds,
+            previouslyFinished: entry.isFinished
+        )
 
         var newlyFinished = false
-        if isLastChapter || completedAllChapters || completedAllDownloaded {
-            if !entry.isFinished {
-                entry.isFinished = true
-                entry.finishedAt = now
-                entry.completedCount += 1
-                newlyFinished = true
-            } else if isLastChapter {
-                entry.finishedAt = now
-            }
+        if eval.isFinished && !entry.isFinished {
+            entry.isFinished = true
+            entry.finishedAt = now
+            entry.completedCount += 1
+            newlyFinished = true
+        } else if eval.isFinished && isLastChapter {
+            entry.finishedAt = now
         }
 
         bookStats[book.bookId] = entry
@@ -201,20 +194,8 @@ final class ReadingStatsStore: ObservableObject {
 
     func toggleBookFinished(book: BookManifest) {
         let now = Date()
-        var entry = bookStats[book.bookId] ?? BookListeningStat(
-            bookId: book.bookId,
-            bookTitle: book.title,
-            bookAuthor: book.author,
-            totalListenedSeconds: 0,
-            completedChapterIds: [],
-            isFinished: false,
-            finishedAt: nil,
-            completedCount: 0,
-            firstListenedAt: now,
-            lastListenedAt: now
-        )
-        entry.bookTitle = book.title
-        entry.bookAuthor = book.author
+        commitBufferedSeconds(now: now)
+        var entry = statOrCreate(for: book, now: now)
         if entry.isFinished {
             entry.isFinished = false
             entry.finishedAt = nil
@@ -268,45 +249,34 @@ final class ReadingStatsStore: ObservableObject {
     }
 
     func flush() {
+        commitBufferedSeconds(now: Date())
         guard isDirty else { return }
-        let snapshot = StatsSnapshot(dailySeconds: dailySeconds, bookStats: bookStats)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        if let data = try? encoder.encode(snapshot) {
-            try? data.write(to: fileURL, options: .atomic)
-            isDirty = false
-            lastFlushDate = Date()
-        }
+        fileStore.flushSync(StatsSnapshot(dailySeconds: dailySeconds, bookStats: bookStats))
+        isDirty = false
     }
 
-    private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL) else {
-            return
+    private func statOrCreate(for book: BookManifest, now: Date) -> BookListeningStat {
+        var entry = bookStats[book.bookId] ?? BookListeningStat(
+            bookId: book.bookId,
+            bookTitle: book.title,
+            bookAuthor: book.author,
+            totalListenedSeconds: 0,
+            completedChapterIds: [],
+            isFinished: false,
+            finishedAt: nil,
+            completedCount: 0,
+            firstListenedAt: now,
+            lastListenedAt: now
+        )
+        entry.bookTitle = book.title
+        entry.bookAuthor = book.author
+        if entry.firstListenedAt == nil {
+            entry.firstListenedAt = now
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode(StatsSnapshot.self, from: data) {
-            dailySeconds = decoded.dailySeconds
-            bookStats = decoded.bookStats
-        }
+        return entry
     }
 
     static func formattedDuration(seconds: Int) -> String {
-        let clamped = max(0, seconds)
-        if clamped < 60 {
-            return "\(clamped) 秒"
-        }
-        let mins = clamped / 60
-        if mins < 60 {
-            return "\(mins) 分钟"
-        }
-        let hours = mins / 60
-        let remMins = mins % 60
-        if remMins == 0 {
-            return "\(hours) 小时"
-        }
-        return "\(hours) 小时 \(remMins) 分"
+        YuTingFormatters.statsDurationSummary(seconds: seconds)
     }
 }

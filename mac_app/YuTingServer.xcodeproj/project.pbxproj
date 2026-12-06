@@ -24,8 +24,15 @@
 		10000000000000000000000E /* ImportEpubSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000E /* ImportEpubSheet.swift */; };
 		10000000000000000000000F /* ModelSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000000F /* ModelSettingsView.swift */; };
 		100000000000000000000012 /* IntroEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000015 /* IntroEditorSheet.swift */; };
+		100000000000000000000014 /* SharedServerComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000017 /* SharedServerComponents.swift */; };
+		100000000000000000000015 /* PathSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000018 /* PathSafety.swift */; };
+		100000000000000000000016 /* SharedFormatters.swift in Sources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000019 /* SharedFormatters.swift */; };
+		100000000000000000000017 /* HTTPProtocolCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001A /* HTTPProtocolCore.swift */; };
+		100000000000000000000018 /* PipelineLogParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001B /* PipelineLogParser.swift */; };
+		100000000000000000000019 /* BookScannerCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20000000000000000000001C /* BookScannerCore.swift */; };
 		100000000000000000000010 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000010 /* Assets.xcassets */; };
-		100000000000000000000011 /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* InfoPlist.strings */; };
+		100000000000000000000011 /* InfoPlist.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000011 /* InfoPlist.xcstrings */; };
+		100000000000000000000013 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 200000000000000000000016 /* Localizable.xcstrings */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -46,10 +53,16 @@
 		20000000000000000000000E /* ImportEpubSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ImportEpubSheet.swift; path = YuTingServer/Views/ImportEpubSheet.swift; sourceTree = "<group>"; };
 		20000000000000000000000F /* ModelSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = ModelSettingsView.swift; path = YuTingServer/Views/ModelSettingsView.swift; sourceTree = "<group>"; };
 		200000000000000000000015 /* IntroEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = IntroEditorSheet.swift; path = YuTingServer/Views/IntroEditorSheet.swift; sourceTree = "<group>"; };
+		200000000000000000000017 /* SharedServerComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SharedServerComponents.swift; path = YuTingServer/Views/SharedServerComponents.swift; sourceTree = "<group>"; };
+		200000000000000000000018 /* PathSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PathSafety.swift; path = ../shared/YuTingCore/Sources/YuTingCore/PathSafety.swift; sourceTree = SOURCE_ROOT; };
+		200000000000000000000019 /* SharedFormatters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = SharedFormatters.swift; path = ../shared/YuTingCore/Sources/YuTingCore/SharedFormatters.swift; sourceTree = SOURCE_ROOT; };
+		20000000000000000000001A /* HTTPProtocolCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = HTTPProtocolCore.swift; path = ../shared/YuTingCore/Sources/YuTingCore/HTTPProtocolCore.swift; sourceTree = SOURCE_ROOT; };
+		20000000000000000000001B /* PipelineLogParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PipelineLogParser.swift; path = ../shared/YuTingCore/Sources/YuTingCore/PipelineLogParser.swift; sourceTree = SOURCE_ROOT; };
+		20000000000000000000001C /* BookScannerCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BookScannerCore.swift; path = ../shared/YuTingCore/Sources/YuTingCore/BookScannerCore.swift; sourceTree = SOURCE_ROOT; };
 		200000000000000000000010 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; name = Assets.xcassets; path = YuTingServer/Assets.xcassets; sourceTree = "<group>"; };
 		200000000000000000000012 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; name = Info.plist; path = YuTingServer/Info.plist; sourceTree = "<group>"; };
-		200000000000000000000013 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "YuTingServer/Resources/zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
-		200000000000000000000014 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = YuTingServer/Resources/en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		200000000000000000000011 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; name = InfoPlist.xcstrings; path = YuTingServer/Resources/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		200000000000000000000016 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; name = Localizable.xcstrings; path = YuTingServer/Resources/Localizable.xcstrings; sourceTree = "<group>"; };
 		2000000000000000000000FF /* YuTingServer.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = YuTingServer.app; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
@@ -104,6 +117,11 @@
 				200000000000000000000007 /* PipelineRunner.swift */,
 				095DED8097F8484F9DFCD9F3 /* PDFBookReader.swift */,
 				200000000000000000000008 /* AppStore.swift */,
+				200000000000000000000018 /* PathSafety.swift */,
+				200000000000000000000019 /* SharedFormatters.swift */,
+				20000000000000000000001A /* HTTPProtocolCore.swift */,
+				20000000000000000000001B /* PipelineLogParser.swift */,
+				20000000000000000000001C /* BookScannerCore.swift */,
 			);
 			name = Services;
 			sourceTree = "<group>";
@@ -112,6 +130,7 @@
 			isa = PBXGroup;
 			children = (
 				200000000000000000000009 /* BrandPalette.swift */,
+				200000000000000000000017 /* SharedServerComponents.swift */,
 				20000000000000000000000A /* MenuBarPopoverView.swift */,
 				20000000000000000000000B /* MainWindowView.swift */,
 				20000000000000000000000C /* ServerDashboardView.swift */,
@@ -126,7 +145,8 @@
 		400000000000000000000005 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
-				200000000000000000000011 /* InfoPlist.strings */,
+				200000000000000000000011 /* InfoPlist.xcstrings */,
+				200000000000000000000016 /* Localizable.xcstrings */,
 			);
 			name = Resources;
 			sourceTree = "<group>";
@@ -175,7 +195,15 @@
 			hasScannedForEncodings = 0;
 			knownRegions = (
 				"zh-Hans",
+				"zh-Hant",
 				en,
+				ja,
+				ko,
+				es,
+				fr,
+				de,
+				"pt-BR",
+				it,
 				Base,
 			);
 			mainGroup = 400000000000000000000000;
@@ -194,7 +222,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				100000000000000000000010 /* Assets.xcassets in Resources */,
-				100000000000000000000011 /* InfoPlist.strings in Resources */,
+				100000000000000000000011 /* InfoPlist.xcstrings in Resources */,
+				100000000000000000000013 /* Localizable.xcstrings in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -222,21 +251,18 @@
 				10000000000000000000000E /* ImportEpubSheet.swift in Sources */,
 				100000000000000000000012 /* IntroEditorSheet.swift in Sources */,
 				10000000000000000000000F /* ModelSettingsView.swift in Sources */,
+				100000000000000000000014 /* SharedServerComponents.swift in Sources */,
+				100000000000000000000015 /* PathSafety.swift in Sources */,
+				100000000000000000000016 /* SharedFormatters.swift in Sources */,
+				100000000000000000000017 /* HTTPProtocolCore.swift in Sources */,
+				100000000000000000000018 /* PipelineLogParser.swift in Sources */,
+				100000000000000000000019 /* BookScannerCore.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXVariantGroup section */
-		200000000000000000000011 /* InfoPlist.strings */ = {
-			isa = PBXVariantGroup;
-			children = (
-				200000000000000000000013 /* zh-Hans */,
-				200000000000000000000014 /* en */,
-			);
-			name = InfoPlist.strings;
-			sourceTree = "<group>";
-		};
 /* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */

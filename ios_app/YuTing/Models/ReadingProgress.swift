@@ -11,10 +11,10 @@ enum ReaderTheme: String, CaseIterable, Codable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .system: return "自动"
-        case .paper: return "纸白"
-        case .parchment: return "护眼"
-        case .night: return "深夜"
+        case .system: return String(localized: "自动")
+        case .paper: return String(localized: "纸白")
+        case .parchment: return String(localized: "护眼")
+        case .night: return String(localized: "深夜")
         }
     }
 
@@ -96,6 +96,64 @@ struct BookReadingPosition: Codable, Hashable {
     var itemId: String? = nil
 }
 
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case system
+    case zhHans = "zh-Hans"
+    case zhHant = "zh-Hant"
+    case en
+    case ja
+    case ko
+    case es
+    case fr
+    case de
+    case ptBR = "pt-BR"
+    case it
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: return String(localized: "跟随系统")
+        case .zhHans: return "简体中文"
+        case .zhHant: return "繁體中文"
+        case .en: return "English"
+        case .ja: return "日本語"
+        case .ko: return "한국어"
+        case .es: return "Español"
+        case .fr: return "Français"
+        case .de: return "Deutsch"
+        case .ptBR: return "Português (Brasil)"
+        case .it: return "Italiano"
+        }
+    }
+
+    var resolvedLocale: Locale {
+        switch self {
+        case .system: return .autoupdatingCurrent
+        default: return Locale(identifier: rawValue)
+        }
+    }
+
+    var isChinese: Bool {
+        self == .zhHans || self == .zhHant
+    }
+
+    static let defaultsKey = "yuting.appLanguage"
+
+    static var saved: AppLanguage {
+        UserDefaults.standard.string(forKey: defaultsKey).flatMap(AppLanguage.init) ?? .system
+    }
+
+    static func apply(_ language: AppLanguage) {
+        UserDefaults.standard.set(language.rawValue, forKey: defaultsKey)
+        if language == .system {
+            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+        } else {
+            UserDefaults.standard.set([language.rawValue], forKey: "AppleLanguages")
+        }
+    }
+}
+
 @MainActor
 final class ReadingSettingsStore: ObservableObject {
     @Published var theme: ReaderTheme {
@@ -116,11 +174,44 @@ final class ReadingSettingsStore: ObservableObject {
     @Published var lockScreenLyricsEnabled: Bool {
         didSet { UserDefaults.standard.set(lockScreenLyricsEnabled, forKey: Keys.lockScreenLyricsEnabled) }
     }
+    static var supportsChineseLearningFeatures: Bool {
+        let saved = AppLanguage.saved
+        if saved != .system {
+            return saved.isChinese
+        }
+        let lang = Bundle.main.preferredLocalizations.first ?? Locale.preferredLanguages.first ?? "zh-Hans"
+        return lang.lowercased().hasPrefix("zh")
+    }
+
+    @Published var appLanguage: AppLanguage {
+        didSet {
+            guard appLanguage != oldValue else { return }
+            AppLanguage.apply(appLanguage)
+            needsLanguageRestart = true
+            if !Self.supportsChineseLearningFeatures {
+                isChildModeEnabled = false
+                showPinyin = false
+            } else {
+                isChildModeEnabled = UserDefaults.standard.object(forKey: Keys.isChildModeEnabled) as? Bool ?? false
+                showPinyin = UserDefaults.standard.object(forKey: Keys.showPinyin) as? Bool ?? false
+            }
+        }
+    }
+    @Published private(set) var needsLanguageRestart = false
+
     @Published var isChildModeEnabled: Bool {
-        didSet { UserDefaults.standard.set(isChildModeEnabled, forKey: Keys.isChildModeEnabled) }
+        didSet {
+            if Self.supportsChineseLearningFeatures {
+                UserDefaults.standard.set(isChildModeEnabled, forKey: Keys.isChildModeEnabled)
+            }
+        }
     }
     @Published var showPinyin: Bool {
-        didSet { UserDefaults.standard.set(showPinyin, forKey: Keys.showPinyin) }
+        didSet {
+            if Self.supportsChineseLearningFeatures {
+                UserDefaults.standard.set(showPinyin, forKey: Keys.showPinyin)
+            }
+        }
     }
     @Published var childFontSize: Double {
         didSet { UserDefaults.standard.set(childFontSize, forKey: Keys.childFontSize) }
@@ -151,6 +242,10 @@ final class ReadingSettingsStore: ObservableObject {
 
     private var cachedProgressMap: [String: BookProgress] = [:]
     private var readingPositions: [String: BookReadingPosition] = [:]
+    private let persistenceQueue = DispatchQueue(label: "com.gdy.yuting.progressStore", qos: .utility)
+    private let encoder = JSONEncoder()
+    private var pendingProgressSave: DispatchWorkItem?
+    private var pendingPositionSave: DispatchWorkItem?
 
     init() {
         let savedTheme = UserDefaults.standard.string(forKey: Keys.theme).flatMap(ReaderTheme.init) ?? .system
@@ -163,8 +258,13 @@ final class ReadingSettingsStore: ObservableObject {
         self.playbackRate = rate > 0 ? rate : 1.0
         self.serverURLString = UserDefaults.standard.string(forKey: Keys.serverURL) ?? ""
         self.lockScreenLyricsEnabled = UserDefaults.standard.object(forKey: Keys.lockScreenLyricsEnabled) as? Bool ?? true
-        self.isChildModeEnabled = UserDefaults.standard.object(forKey: Keys.isChildModeEnabled) as? Bool ?? false
-        self.showPinyin = UserDefaults.standard.object(forKey: Keys.showPinyin) as? Bool ?? false
+        self.appLanguage = AppLanguage.saved
+        self.isChildModeEnabled = Self.supportsChineseLearningFeatures
+            ? (UserDefaults.standard.object(forKey: Keys.isChildModeEnabled) as? Bool ?? false)
+            : false
+        self.showPinyin = Self.supportsChineseLearningFeatures
+            ? (UserDefaults.standard.object(forKey: Keys.showPinyin) as? Bool ?? false)
+            : false
         let cfs = UserDefaults.standard.double(forKey: Keys.childFontSize)
         self.childFontSize = cfs > 0 ? cfs : 28.0
         let crate = UserDefaults.standard.float(forKey: Keys.childPlaybackRate)
@@ -183,7 +283,7 @@ final class ReadingSettingsStore: ObservableObject {
     }
 
     func enterChildMode(player: AudioPlayerManager) {
-        guard !isChildModeEnabled else { return }
+        guard Self.supportsChineseLearningFeatures, !isChildModeEnabled else { return }
         UserDefaults.standard.set(playbackRate, forKey: Keys.savedAdultPlaybackRate)
         if !showPinyin {
             showPinyin = true
@@ -215,7 +315,7 @@ final class ReadingSettingsStore: ObservableObject {
     }
 
     func progress(for bookId: String) -> BookProgress? {
-        cachedProgressMap[bookId] ?? progressByBook[bookId]
+        cachedProgressMap[bookId]
     }
 
     func readingPosition(for bookId: String) -> BookReadingPosition? {
@@ -225,9 +325,15 @@ final class ReadingSettingsStore: ObservableObject {
     func saveReadingPosition(_ position: BookReadingPosition, for bookId: String) {
         guard readingPositions[bookId] != position else { return }
         readingPositions[bookId] = position
-        if let data = try? JSONEncoder().encode(readingPositions) {
-            UserDefaults.standard.set(data, forKey: Keys.readingPositions)
+        let snapshot = readingPositions
+        pendingPositionSave?.cancel()
+        let work = DispatchWorkItem { [encoder] in
+            if let data = try? encoder.encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Keys.readingPositions)
+            }
         }
+        pendingPositionSave = work
+        persistenceQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     func saveProgress(bookId: String, chapterId: String, positionMs: Int, notifyUI: Bool = true) {
@@ -238,13 +344,21 @@ final class ReadingSettingsStore: ObservableObject {
             updatedAt: Date()
         )
         cachedProgressMap[bookId] = record
-        UserDefaults.standard.set(bookId, forKey: Keys.lastBookId)
-        if let data = try? JSONEncoder().encode(cachedProgressMap) {
-            UserDefaults.standard.set(data, forKey: Keys.progressMap)
+        let snapshot = cachedProgressMap
+        pendingProgressSave?.cancel()
+        let work = DispatchWorkItem { [encoder] in
+            UserDefaults.standard.set(bookId, forKey: Keys.lastBookId)
+            if let data = try? encoder.encode(snapshot) {
+                UserDefaults.standard.set(data, forKey: Keys.progressMap)
+            }
         }
+        pendingProgressSave = work
         if notifyUI {
+            persistenceQueue.async(execute: work)
             progressByBook = cachedProgressMap
             lastBookId = bookId
+        } else {
+            persistenceQueue.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
     }
 }

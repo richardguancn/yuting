@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from ..i18n import t
 from .base import SynthesisResult
 
 
@@ -10,9 +11,7 @@ class GeminiTTSProvider:
         self.api_key = api_key
         self.model_id = model_id
         if not self.api_key:
-            raise RuntimeError(
-                "GeminiTTSProvider 需要提供 GEMINI_API_KEY；鱼听默认使用本地语音合成。"
-            )
+            raise RuntimeError(t("gemini.missing_api_key"))
 
     @property
     def sample_rate(self) -> int:
@@ -26,4 +25,4 @@ class GeminiTTSProvider:
         language: str = "Chinese",
         seed: int = 42,
     ) -> SynthesisResult:
-        raise NotImplementedError("预留接口：配置 GEMINI_API_KEY 后可接入 google-genai SDK 实现。")
+        raise NotImplementedError(t("gemini.not_implemented"))

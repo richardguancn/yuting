@@ -121,35 +121,43 @@ struct PipelineConfig: Codable, Equatable, Sendable {
         "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-bf16",
     ]
 
-    static let presetSpeakerGroups: [(title: String, speakers: [(id: String, label: String)])] = [
-        ("普通音色", [
-            ("uncle_fu", "沉稳学者男声"),
-            ("serena", "温和知性女声"),
-            ("vivian", "清亮女声"),
-            ("dylan", "北京青年男声"),
-            ("eric", "四川青年男声"),
-            ("ryan", "英文男声"),
-            ("aiden", "英文青年男声"),
-            ("ono_anna", "日语轻快女声"),
-            ("sohee", "韩语温柔女声"),
-        ]),
-        ("合成童声", [
-            ("child_boy", "自然男童"),
-            ("child_girl", "清亮女童"),
-            ("child_playful", "活泼童声"),
-        ]),
-    ]
-
-    static func presetSpeakerLabel(_ id: String) -> String? {
-        presetSpeakerGroups.lazy.flatMap(\.speakers).first { $0.id == id }?.label
+    static var presetSpeakerGroups: [(title: String, speakers: [(id: String, label: String)])] {
+        [
+            (String(localized: "普通音色"), [
+                ("uncle_fu", String(localized: "沉稳学者男声")),
+                ("serena", String(localized: "温和知性女声")),
+                ("vivian", String(localized: "清亮女声")),
+                ("dylan", String(localized: "北京青年男声")),
+                ("eric", String(localized: "四川青年男声")),
+                ("ryan", String(localized: "英文男声")),
+                ("aiden", String(localized: "英文青年男声")),
+                ("ono_anna", String(localized: "日语轻快女声")),
+                ("sohee", String(localized: "韩语温柔女声")),
+            ]),
+            (String(localized: "合成童声"), [
+                ("child_boy", String(localized: "自然男童")),
+                ("child_girl", String(localized: "清亮女童")),
+                ("child_playful", String(localized: "活泼童声")),
+            ]),
+        ]
     }
 
-    static let presetTargetLanguages: [(id: String, label: String)] = [
-        ("chinese", "中文 (chinese)"),
-        ("english", "英文 (english)"),
-        ("japanese", "日文 (japanese)"),
-        ("korean", "韩文 (korean)"),
-    ]
+    private static let presetSpeakerLabelsById: [String: String] = Dictionary(
+        uniqueKeysWithValues: presetSpeakerGroups.flatMap(\.speakers)
+    )
+
+    static func presetSpeakerLabel(_ id: String) -> String? {
+        presetSpeakerLabelsById[id]
+    }
+
+    static var presetTargetLanguages: [(id: String, label: String)] {
+        [
+            ("chinese", String(localized: "中文 (chinese)")),
+            ("english", String(localized: "英文 (english)")),
+            ("japanese", String(localized: "日文 (japanese)")),
+            ("korean", String(localized: "韩文 (korean)")),
+        ]
+    }
 
     static func shortModelDisplay(_ fullId: String) -> String {
         let last = fullId.split(separator: "/").last.map(String.init) ?? fullId

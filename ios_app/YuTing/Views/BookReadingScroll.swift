@@ -34,6 +34,7 @@ extension View {
     }
 }
 
+/// 阅读器章节对齐缓存：支持后台异步解码与 LRU 内存淘汰（上限 12 章），避免长篇整本加载引发 OOM 或主线程卡顿。
 @MainActor
 final class ReaderChapterCache: ObservableObject {
     enum Content {
@@ -42,13 +43,23 @@ final class ReaderChapterCache: ObservableObject {
     }
 
     @Published private var chapters: [String: Content] = [:]
+    private var accessOrder: [String] = []
+    private var loadingKeys: Set<String> = []
+    private let maxAvailableChapters = 12
 
     func content(for chapter: ChapterMeta) -> Content? {
-        chapters[chapter.alignmentFile]
+        if let hit = chapters[chapter.alignmentFile] {
+            touchKey(chapter.alignmentFile)
+            return hit
+        }
+        return nil
     }
 
     func load(_ chapter: ChapterMeta, bookId: String, library: BookLibraryStore) {
-        guard content(for: chapter) == nil else { return }
+        guard chapters[chapter.alignmentFile] == nil else {
+            touchKey(chapter.alignmentFile)
+            return
+        }
         if let alignment = library.loadAlignment(bookId: bookId, chapter: chapter) {
             store(alignment, for: chapter)
         } else {
@@ -56,11 +67,33 @@ final class ReaderChapterCache: ObservableObject {
         }
     }
 
-    func store(_ alignment: ChapterAlignment, for chapter: ChapterMeta) {
-        if case let .available(previous, _) = content(for: chapter), previous == alignment {
+    func loadAsync(_ chapter: ChapterMeta, bookId: String, library: BookLibraryStore) async {
+        let key = chapter.alignmentFile
+        if chapters[key] != nil {
+            touchKey(key)
             return
         }
-        chapters[chapter.alignmentFile] = .available(alignment, sentences: alignment.flattenedSentences())
+        guard !loadingKeys.contains(key) else { return }
+        loadingKeys.insert(key)
+        defer { loadingKeys.remove(key) }
+
+        let alignment = await library.loadAlignmentAsync(bookId: bookId, alignmentFile: key)
+        if let alignment {
+            store(alignment, for: chapter)
+        } else {
+            chapters[key] = .unavailable
+        }
+    }
+
+    func store(_ alignment: ChapterAlignment, for chapter: ChapterMeta) {
+        let key = chapter.alignmentFile
+        if case let .available(previous, _) = chapters[key], previous == alignment {
+            touchKey(key)
+            return
+        }
+        chapters[key] = .available(alignment, sentences: alignment.flattenedSentences())
+        touchKey(key)
+        evictIfNeeded()
     }
 
     func retryUnavailable() {
@@ -70,6 +103,31 @@ final class ReaderChapterCache: ObservableObject {
         }
         for path in unavailable {
             chapters[path] = nil
+            accessOrder.removeAll { $0 == path }
+        }
+    }
+
+    func invalidateAll() {
+        chapters.removeAll()
+        accessOrder.removeAll()
+        loadingKeys.removeAll()
+    }
+
+    private func touchKey(_ key: String) {
+        accessOrder.removeAll { $0 == key }
+        accessOrder.append(key)
+    }
+
+    private func evictIfNeeded() {
+        var availableCount = chapters.values.reduce(into: 0) { count, item in
+            if case .available = item { count += 1 }
+        }
+        while availableCount > maxAvailableChapters, !accessOrder.isEmpty {
+            let oldest = accessOrder.removeFirst()
+            if case .available = chapters[oldest] {
+                chapters.removeValue(forKey: oldest)
+                availableCount -= 1
+            }
         }
     }
 }
@@ -99,6 +157,8 @@ final class ReaderPageNavigator {
         guard abs(destination - current.y) > 1 else { return false }
 
         anchor?.onTurn()
+        let feedback = UIImpactFeedbackGenerator(style: .light)
+        feedback.impactOccurred()
         pageAnimation?.removeFromSuperview()
         let animation = transitionView(in: scrollView)
         scrollView.setContentOffset(CGPoint(x: current.x, y: destination), animated: false)
@@ -108,8 +168,11 @@ final class ReaderPageNavigator {
                 animation.subviews.first?.transform = CGAffineTransform(
                     translationX: -direction.sign * animation.bounds.width, y: 0
                 )
-            } completion: { _ in
-                animation.removeFromSuperview()
+            } completion: { [weak self, weak animation] _ in
+                animation?.removeFromSuperview()
+                if self?.pageAnimation === animation {
+                    self?.pageAnimation = nil
+                }
             }
         }
         return true
@@ -153,6 +216,7 @@ final class ReaderScrollAnchor: UIView, UIGestureRecognizerDelegate {
     var onTurn: () -> Void
     private weak var attachedScrollView: UIScrollView?
     private lazy var turnGesture = UIPanGestureRecognizer(target: self, action: #selector(turnPage(_:)))
+    private lazy var edgeTapGesture = UITapGestureRecognizer(target: self, action: #selector(handleEdgeTap(_:)))
 
     init(navigator: ReaderPageNavigator, canTurn: Bool, onTurn: @escaping () -> Void) {
         self.navigator = navigator
@@ -163,22 +227,40 @@ final class ReaderScrollAnchor: UIView, UIGestureRecognizerDelegate {
         turnGesture.delegate = self
         turnGesture.cancelsTouchesInView = false
         turnGesture.maximumNumberOfTouches = 1
+        edgeTapGesture.delegate = self
+        edgeTapGesture.cancelsTouchesInView = true
+        edgeTapGesture.delaysTouchesBegan = false
+        edgeTapGesture.delaysTouchesEnded = false
     }
 
     required init?(coder: NSCoder) { return nil }
 
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if superview == nil {
+            detach()
+        } else if window != nil {
+            DispatchQueue.main.async { [weak self] in self?.attach() }
+        }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
-            attachedScrollView?.removeGestureRecognizer(turnGesture)
-            if navigator?.anchor === self {
-                navigator?.scrollView = nil
-                navigator?.anchor = nil
-            }
-            attachedScrollView = nil
+            detach()
         } else {
             DispatchQueue.main.async { [weak self] in self?.attach() }
         }
+    }
+
+    private func detach() {
+        attachedScrollView?.removeGestureRecognizer(turnGesture)
+        attachedScrollView?.removeGestureRecognizer(edgeTapGesture)
+        if navigator?.anchor === self {
+            navigator?.scrollView = nil
+            navigator?.anchor = nil
+        }
+        attachedScrollView = nil
     }
 
     private func attach() {
@@ -190,13 +272,30 @@ final class ReaderScrollAnchor: UIView, UIGestureRecognizerDelegate {
                 navigator?.scrollView = scrollView
                 navigator?.anchor = self
                 scrollView.addGestureRecognizer(turnGesture)
+                scrollView.addGestureRecognizer(edgeTapGesture)
                 return
             }
             ancestor = view.superview
         }
     }
 
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer === edgeTapGesture else { return true }
+        guard canTurn, let scrollView = attachedScrollView, scrollView.bounds.width > 0 else { return false }
+        var currentView: UIView? = touch.view
+        while let view = currentView, view !== scrollView {
+            if view is UIControl { return false }
+            currentView = view.superview
+        }
+        let x = touch.location(in: scrollView).x
+        let edgeWidth = scrollView.bounds.width * 0.22
+        return x <= edgeWidth || x >= scrollView.bounds.width - edgeWidth
+    }
+
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === edgeTapGesture {
+            return canTurn
+        }
         guard canTurn, let scrollView = attachedScrollView else { return false }
         let speed = turnGesture.velocity(in: scrollView)
         let startX = turnGesture.location(in: scrollView).x - turnGesture.translation(in: scrollView).x
@@ -213,5 +312,18 @@ final class ReaderScrollAnchor: UIView, UIGestureRecognizerDelegate {
         let distance = gesture.translation(in: scrollView)
         guard abs(distance.x) >= 42, abs(distance.x) > abs(distance.y) * 1.3 else { return }
         navigator?.turn(distance.x < 0 ? .next : .previous)
+    }
+
+    @objc private func handleEdgeTap(_ gesture: UITapGestureRecognizer) {
+        guard gesture.state == .ended,
+              let scrollView = attachedScrollView,
+              scrollView.bounds.width > 0 else { return }
+        let x = gesture.location(in: scrollView).x
+        let edgeWidth = scrollView.bounds.width * 0.22
+        if x <= edgeWidth {
+            navigator?.turn(.previous)
+        } else if x >= scrollView.bounds.width - edgeWidth {
+            navigator?.turn(.next)
+        }
     }
 }

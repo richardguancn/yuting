@@ -12,17 +12,24 @@ struct ReadingStatsView: View {
         stats.recentDailyPoints(days: 7)
     }
 
-    private var sortedBookEntries: [(book: BookManifest?, stat: BookListeningStat?, progress: BookProgress?)] {
-        var result: [(book: BookManifest?, stat: BookListeningStat?, progress: BookProgress?)] = []
+    private struct StatEntry {
+        let entryId: String
+        let book: BookManifest?
+        let stat: BookListeningStat?
+        let progress: BookProgress?
+    }
+
+    private var sortedBookEntries: [StatEntry] {
+        var result: [StatEntry] = []
         var seenIds = Set<String>()
 
         for book in library.books {
             seenIds.insert(book.bookId)
-            result.append((book, stats.stat(for: book.bookId), settings.progress(for: book.bookId)))
+            result.append(StatEntry(entryId: book.bookId, book: book, stat: stats.stat(for: book.bookId), progress: settings.progress(for: book.bookId)))
         }
 
         for (bookId, stat) in stats.bookStats where !seenIds.contains(bookId) {
-            result.append((nil, stat, settings.progress(for: bookId)))
+            result.append(StatEntry(entryId: bookId, book: nil, stat: stat, progress: settings.progress(for: bookId)))
         }
 
         return result.sorted { lhs, rhs in
@@ -46,32 +53,35 @@ struct ReadingStatsView: View {
         .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
         .navigationTitle("播放统计")
         .navigationBarTitleDisplayMode(.large)
+        .onAppear {
+            stats.commitPendingToUI()
+        }
     }
 
     private var summaryGrid: some View {
         let columns = [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)]
         return LazyVGrid(columns: columns, spacing: 12) {
             statTile(
-                title: "累计听书",
+                title: String(localized: "累计听书"),
                 value: ReadingStatsStore.formattedDuration(seconds: stats.totalListenedSeconds),
                 icon: "headphones",
                 tint: BrandPalette.clownfishOrange
             )
             statTile(
-                title: "今日已听",
+                title: String(localized: "今日已听"),
                 value: ReadingStatsStore.formattedDuration(seconds: stats.todayListenedSeconds),
                 icon: "sun.max.fill",
                 tint: BrandPalette.oceanTeal
             )
             statTile(
-                title: "连续听书",
-                value: "\(stats.currentStreakDays) 天",
+                title: String(localized: "连续听书"),
+                value: String(localized: "\(stats.currentStreakDays) 天"),
                 icon: "flame.fill",
                 tint: BrandPalette.clownfishOrange
             )
             statTile(
-                title: "已听完 / 划线",
-                value: "\(stats.finishedBookCount) 本 · \(highlights.highlights.count) 条",
+                title: String(localized: "已听完 / 划线"),
+                value: String(localized: "\(stats.finishedBookCount) 本 · \(highlights.highlights.count) 条"),
                 icon: "checkmark.seal.fill",
                 tint: BrandPalette.oceanTeal
             )
@@ -169,20 +179,18 @@ struct ReadingStatsView: View {
                 .font(.headline)
 
             if sortedBookEntries.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "chart.bar.doc.horizontal")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("开始听书后，这里会自动统计每本书的收听时长与完成度。")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
+                EmptyStatePlaceholder(
+                    systemImage: "chart.bar.doc.horizontal",
+                    iconSize: 28,
+                    iconColor: .secondary,
+                    title: String(localized: "暂无收听记录"),
+                    subtitle: String(localized: "开始听书后，这里会自动统计每本书的收听时长与完成度。"),
+                    titleFont: .subheadline.weight(.medium)
+                )
                 .padding(.vertical, 28)
                 .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: BrandPalette.cardRadius))
             } else {
-                ForEach(Array(sortedBookEntries.enumerated()), id: \.offset) { _, entry in
+                ForEach(sortedBookEntries, id: \.entryId) { entry in
                     bookStatRow(book: entry.book, stat: entry.stat, progress: entry.progress)
                 }
             }
@@ -191,7 +199,7 @@ struct ReadingStatsView: View {
 
     @ViewBuilder
     private func bookStatRow(book: BookManifest?, stat: BookListeningStat?, progress: BookProgress?) -> some View {
-        let title = book?.title ?? stat?.bookTitle ?? "未知书籍"
+        let title = book?.title ?? stat?.bookTitle ?? String(localized: "未知书籍")
         let author = book?.author ?? stat?.bookAuthor ?? ""
         let listenedSec = stat?.totalListenedSeconds ?? 0
         let isFinished = stat?.isFinished ?? false
@@ -204,12 +212,8 @@ struct ReadingStatsView: View {
             }
         } label: {
             HStack(spacing: 12) {
-                if let book, let cover = library.coverImage(for: book) {
-                    Image(uiImage: cover)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 50, height: 68)
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                if let book {
+                    BookCoverThumbnailView(book: book, library: library, width: 50, height: 68, cornerRadius: 7, placeholderIconSize: 20, placeholderOpacity: 0.15)
                 } else {
                     RoundedRectangle(cornerRadius: 7)
                         .fill(BrandPalette.oceanTeal.opacity(0.15))

@@ -23,10 +23,10 @@ final class PipelineRunner: @unchecked Sendable {
 
     private let ioQueue = DispatchQueue(label: "com.gdy.yuting.server.pipeline-io")
     private var currentProcess: Process?
-    private var lineBuffer = Data()
+    private var splitter = LineChunkSplitter()
+    private var router = PipelineEventRouter()
     private var activeTaskKind: PipelineTaskKind?
     private var activeBookId: String = ""
-    private var activeChapterId: String = ""
     private var wasCancelled: Bool = false
 
     static func checkEnvironment(config: PipelineConfig) -> EnvironmentStatus {
@@ -66,10 +66,6 @@ final class PipelineRunner: @unchecked Sendable {
         return searchPaths.first(where: { fm.isExecutableFile(atPath: $0) })
     }
 
-    func isRunning() -> Bool {
-        ioQueue.sync { currentProcess?.isRunning == true }
-    }
-
     func run(
         kind: PipelineTaskKind,
         bookId: String,
@@ -98,8 +94,7 @@ final class PipelineRunner: @unchecked Sendable {
                 finalArgs = (bundled ? ["run", "--locked", "--no-editable", "audiobook"] : ["run", "audiobook"])
                     + subcommandArgs
             } else {
-                callbacks.onLog("[错误] 未找到 audiobook 可执行文件（\(venvCLI)）或 uv（\(config.uvPath)）")
-                callbacks.onFinished(-1, false, kind)
+                callbacks.onLog(String(localized: "[错误] 未找到 audiobook 可执行文件（\(venvCLI)）或 uv（\(config.uvPath)）"))
                 return false
             }
 
@@ -110,12 +105,10 @@ final class PipelineRunner: @unchecked Sendable {
 
             var env = ProcessInfo.processInfo.environment
             let extraPath = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-            if let old = env["PATH"], !old.isEmpty {
-                env["PATH"] = "\(extraPath):\(old)"
-            } else {
-                env["PATH"] = extraPath
-            }
+            env["PATH"] = (env["PATH"].map { $0.isEmpty ? extraPath : "\(extraPath):\($0)" }) ?? extraPath
             env["PYTHONUNBUFFERED"] = "1"
+            env["YUTING_LANG"] = Self.resolvedPipelineLanguage()
+            env["YUTING_EVENTS"] = "1"
             if bundled {
                 env["UV_PROJECT_ENVIRONMENT"] = environment.path
                 env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -126,36 +119,45 @@ final class PipelineRunner: @unchecked Sendable {
             process.standardOutput = pipe
             process.standardError = pipe
 
-            self.lineBuffer.removeAll(keepingCapacity: false)
+            self.splitter = LineChunkSplitter()
+            self.router.reset()
             self.activeTaskKind = kind
             self.activeBookId = bookId
-            self.activeChapterId = ""
             self.wasCancelled = false
             self.currentProcess = process
 
-            callbacks.onLog("▶ 启动任务：\(kind.rawValue) [\(bookId)]")
+            let hiddenMask = String(localized: "[已隐藏]")
+            callbacks.onLog(String(localized: "▶ 启动任务：\(kind.displayName) [\(bookId)]"))
             let logArgs = finalArgs.enumerated().map { index, argument in
-                index > 0 && finalArgs[index - 1] == "--llm-api-key" ? "[已隐藏]" : argument
+                index > 0 && finalArgs[index - 1] == "--llm-api-key" ? hiddenMask : argument
             }
             callbacks.onLog("$ \(URL(fileURLWithPath: executablePath).lastPathComponent) \(logArgs.joined(separator: " "))")
 
-            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let data = handle.availableData
-                guard let self, !data.isEmpty else { return }
-                self.ioQueue.async {
+            // 所有 pipe 读取与 EOF 收尾严格串行于 ioQueue，消除并发读撕裂 UTF-8 与乱序回调
+            let readHandle = pipe.fileHandleForReading
+            readHandle.readabilityHandler = { [weak self] handle in
+                self?.ioQueue.async { [weak self] in
+                    guard let self else { return }
+                    let data = handle.availableData
+                    if data.isEmpty {
+                        handle.readabilityHandler = nil
+                        return
+                    }
                     self.consumeChunk(data, callbacks: callbacks)
                 }
             }
 
             process.terminationHandler = { [weak self] proc in
-                guard let self else { return }
-                pipe.fileHandleForReading.readabilityHandler = nil
-                let trailing = pipe.fileHandleForReading.readDataToEndOfFile()
-                self.ioQueue.async {
+                self?.ioQueue.async { [weak self] in
+                    guard let self else { return }
+                    readHandle.readabilityHandler = nil
+                    let trailing = readHandle.readDataToEndOfFile()
                     if !trailing.isEmpty {
                         self.consumeChunk(trailing, callbacks: callbacks)
                     }
-                    self.flushRemainingBuffer(callbacks: callbacks)
+                    for line in self.splitter.finishRemaining() {
+                        self.handleLogLine(line, callbacks: callbacks)
+                    }
                     let exitCode = proc.terminationStatus
                     let cancelled = self.wasCancelled
                     self.currentProcess = nil
@@ -172,12 +174,11 @@ final class PipelineRunner: @unchecked Sendable {
                 try process.run()
                 return true
             } catch {
-                pipe.fileHandleForReading.readabilityHandler = nil
+                readHandle.readabilityHandler = nil
                 self.currentProcess = nil
                 self.activeTaskKind = nil
                 self.wasCancelled = false
-                callbacks.onLog("[错误] 进程启动失败：\(error.localizedDescription)")
-                callbacks.onFinished(-1, false, kind)
+                callbacks.onLog(String(localized: "[错误] 进程启动失败：\(error.localizedDescription)"))
                 return false
             }
         }
@@ -187,125 +188,104 @@ final class PipelineRunner: @unchecked Sendable {
         ioQueue.async {
             guard let proc = self.currentProcess, proc.isRunning else { return }
             self.wasCancelled = true
-            let pid = proc.processIdentifier
-            proc.terminate()
-            self.ioQueue.asyncAfter(deadline: .now() + 2.0) { [weak proc] in
-                if let proc, proc.isRunning {
+            let rootPid = proc.processIdentifier
+            let pids = Self.collectProcessTree(root: rootPid)
+            // 自底向上发送 SIGTERM，防止 uv/Python/ffmpeg 子孙进程残留孤儿占用 GPU/内存
+            for pid in pids.reversed() {
+                Darwin.kill(pid, SIGTERM)
+            }
+            self.ioQueue.asyncAfter(deadline: .now() + 2.0) {
+                for pid in Self.collectProcessTree(root: rootPid).reversed() {
                     Darwin.kill(pid, SIGKILL)
+                }
+                if proc.isRunning {
+                    Darwin.kill(rootPid, SIGKILL)
                 }
             }
         }
+    }
+
+    private static func collectProcessTree(root: pid_t) -> [pid_t] {
+        var result: [pid_t] = []
+        var stack: [pid_t] = [root]
+        var visited = Set<pid_t>()
+
+        while let pid = stack.popLast() {
+            guard pid > 0, visited.insert(pid).inserted else { continue }
+            result.append(pid)
+            var count = proc_listchildpids(pid, nil, 0)
+            if count > 0 {
+                let capacity = Int(count) / MemoryLayout<pid_t>.size + 16
+                var children = [pid_t](repeating: 0, count: capacity)
+                count = proc_listchildpids(pid, &children, Int32(capacity * MemoryLayout<pid_t>.size))
+                let actual = Int(count) / MemoryLayout<pid_t>.size
+                for i in 0..<max(0, min(actual, capacity)) where children[i] > 0 {
+                    stack.append(children[i])
+                }
+            }
+        }
+        return result
     }
 
     private func consumeChunk(_ data: Data, callbacks: Callbacks) {
-        lineBuffer.append(data)
-        while let newlineIndex = lineBuffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
-            let lineData = lineBuffer.subdata(in: 0..<newlineIndex)
-            lineBuffer.removeSubrange(0...newlineIndex)
-            if let text = String(data: lineData, encoding: .utf8) {
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    handleLogLine(trimmed, callbacks: callbacks)
-                }
-            }
+        for rawLine in splitter.append(data) {
+            handleLogLine(rawLine, callbacks: callbacks)
         }
     }
 
-    private func flushRemainingBuffer(callbacks: Callbacks) {
-        guard !lineBuffer.isEmpty else { return }
-        if let text = String(data: lineBuffer, encoding: .utf8) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                handleLogLine(trimmed, callbacks: callbacks)
-            }
-        }
-        lineBuffer.removeAll(keepingCapacity: false)
-    }
+    private func handleLogLine(_ rawLine: String, callbacks: Callbacks) {
+        let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
 
-    private static func shouldSuppressNoiseLine(_ line: String) -> Bool {
-        if line.contains("multiprocessing/resource_tracker.py") { return true }
-        if line.contains("UserWarning: resource_tracker") { return true }
-        if line.trimmingCharacters(in: .whitespaces) == "warnings.warn(" { return true }
-        return false
-    }
-
-    private func handleLogLine(_ line: String, callbacks: Callbacks) {
-        if Self.shouldSuppressNoiseLine(line) {
-            return
-        }
-        callbacks.onLog(line)
-        guard let kind = activeTaskKind else { return }
-
-        if let cid = Self.matchChapterStart(line) {
-            activeChapterId = cid
-            callbacks.onProgress(
-                PipelineProgress(
+        let kind = activeTaskKind
+        let actions = router.process(line: trimmed, hasActiveTask: kind != nil)
+        for action in actions {
+            switch action {
+            case .ignoreNoise:
+                break
+            case .logOnly(let text):
+                callbacks.onLog(text)
+            case .chapterStart(let cid):
+                guard let kind else { break }
+                callbacks.onProgress(PipelineProgress(
                     taskKind: kind,
                     bookId: activeBookId,
                     chapterId: cid,
                     current: 0,
                     total: 0,
-                    previewText: "正在加载或准备章节 \(cid)..."
-                )
-            )
-            return
-        }
-
-        if let (cid, cur, tot, preview) = Self.matchSentenceProgress(line) {
-            activeChapterId = cid
-            callbacks.onProgress(
-                PipelineProgress(
+                    previewText: String(localized: "正在加载或准备章节 \(cid)...")
+                ))
+            case .sentenceProgress(let cid, let cur, let tot, let preview):
+                guard let kind else { break }
+                callbacks.onProgress(PipelineProgress(
                     taskKind: kind,
                     bookId: activeBookId,
                     chapterId: cid,
                     current: cur,
                     total: tot,
                     previewText: preview
-                )
-            )
-            return
-        }
-
-        if Self.matchChapterComplete(line) != nil || line.hasPrefix("使用作者公开原声：") {
-            callbacks.onLibraryChanged()
+                ))
+            case .libraryChanged:
+                callbacks.onLibraryChanged()
+            }
         }
     }
 
-    private static func matchChapterStart(_ line: String) -> String? {
-        let prefix = "=== 开始合成章节："
-        let suffix = " ==="
-        guard line.hasPrefix(prefix), line.hasSuffix(suffix) else { return nil }
-        return String(line.dropFirst(prefix.count).dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
-    }
-
-    private static func matchChapterComplete(_ line: String) -> String? {
-        let prefix = "=== 完成 "
-        guard line.hasPrefix(prefix), let colon = line.firstIndex(of: ":") else { return nil }
-        let start = line.index(line.startIndex, offsetBy: prefix.count)
-        guard start < colon else { return nil }
-        return String(line[start..<colon]).trimmingCharacters(in: .whitespaces)
-    }
-
-    private static func matchSentenceProgress(_ line: String) -> (String, Int, Int, String)? {
-        // 匹配格式：[03_ch01] 12/317 (3%) - 文本预览...
-        guard let openBracket = line.firstIndex(of: "["),
-              let closeBracket = line[openBracket...].firstIndex(of: "]") else {
-            return nil
+    private static func resolvedPipelineLanguage() -> String {
+        let saved = AppLanguage.saved
+        if saved != .system {
+            return saved.rawValue
         }
-        let cid = String(line[line.index(after: openBracket)..<closeBracket])
-        let rest = line[line.index(after: closeBracket)...].trimmingCharacters(in: .whitespaces)
-        guard let slash = rest.firstIndex(of: "/"),
-              let spaceAfterTotal = rest[slash...].firstIndex(of: " "),
-              let current = Int(rest[..<slash]),
-              let total = Int(rest[rest.index(after: slash)..<spaceAfterTotal]) else {
-            return nil
+        let raw = Bundle.main.preferredLocalizations.first ?? Locale.preferredLanguages.first ?? "zh-Hans"
+        let lower = raw.lowercased()
+        if lower.hasPrefix("zh-hant") || lower.hasPrefix("zh-tw") || lower.hasPrefix("zh-hk") || lower.hasPrefix("zh-mo") {
+            return "zh-Hant"
         }
-        let preview: String
-        if let dashRange = rest.range(of: " - ") {
-            preview = String(rest[dashRange.upperBound...])
-        } else {
-            preview = ""
+        if lower.hasPrefix("zh") { return "zh-Hans" }
+        if lower.hasPrefix("pt") { return "pt-BR" }
+        for lang in ["en", "ja", "ko", "es", "fr", "de", "it"] where lower.hasPrefix(lang) {
+            return lang
         }
-        return (cid, current, total, preview)
+        return "en"
     }
 }

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from .audio_packager import _staged_output
 from .book_images import native_import_command, save_book_image
+from .i18n import t
 from .models import ParsedChapter, ParsedParagraph
 
 
@@ -36,14 +37,14 @@ def parse_pdf(
     source: Path, book_dir: Path, helper: Path | None = None
 ) -> tuple[str, str, str, list[ParsedChapter]]:
     if platform.system() != "Darwin":
-        raise RuntimeError("PDF 导入使用 macOS 自带的文字识别，请在 Mac 上导入。")
+        raise RuntimeError(t("pdf.macos_required"))
     with tempfile.TemporaryDirectory(prefix="yuting-pdf-") as folder:
         work = Path(folder)
         command = native_import_command(helper, "--yuting-read-pdf", "run", work)
         try:
             subprocess.run([*command, str(source.resolve()), str(work)], check=True)
         except (OSError, subprocess.CalledProcessError) as error:
-            raise RuntimeError("PDF 导入失败，请查看任务日志中的原因。") from error
+            raise RuntimeError(t("pdf.import_failed")) from error
         result = json.loads((work / "pages.json").read_text(encoding="utf-8"))
 
         pages = result["pages"]

@@ -37,8 +37,15 @@ struct ImportEpubSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
-                TextField("书目目录 ID（英文/拼音/下划线）", text: $bookId)
+                TextField("书目目录 ID（英文/数字/下划线/连字符）", text: $bookId)
                     .textFieldStyle(.roundedBorder)
+
+                let trimmedId = bookId.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedId.isEmpty && !YuTingPathSafety.isValidBookId(trimmedId) {
+                    Text("目录 ID 须以字母或数字开头，仅允许字母、数字、点、下划线与连字符，且不能包含 ..")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
 
                 Picker("作者性别（决定默认旁白音色）", selection: $authorGender) {
                     Text("自动判断 / 未知").tag("unknown")
@@ -77,7 +84,11 @@ struct ImportEpubSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(BrandPalette.clownfishOrange)
-                .disabled(sourceURL == nil || bookId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.isRunningTask)
+                .disabled(
+                    sourceURL == nil
+                    || !YuTingPathSafety.isValidBookId(bookId.trimmingCharacters(in: .whitespacesAndNewlines))
+                    || store.isRunningTask
+                )
             }
         }
         .padding(20)
@@ -91,13 +102,13 @@ struct ImportEpubSheet: View {
     }
 
     private func pickBook() {
-        let panel = NSOpenPanel()
-        panel.title = "选择 EPUB 或 PDF 电子书"
-        panel.allowedContentTypes = [.epub, .pdf]
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.directoryURL = URL.documentsDirectory
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = FilePanelHelper.pick(
+            title: String(localized: "选择 EPUB 或 PDF 电子书"),
+            chooseDirectories: false,
+            chooseFiles: true,
+            allowedTypes: [.epub, .pdf],
+            initialDirectory: URL.documentsDirectory
+        ) {
             sourceURL = url
             bookId = Self.suggestBookId(from: url)
         }

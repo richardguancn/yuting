@@ -4,7 +4,6 @@ import SwiftUI
 struct ServerDashboardView: View {
     @ObservedObject var store: AppStore
     @State private var portInput: String = ""
-    @State private var copiedAddress: String?
 
     var body: some View {
         ScrollView {
@@ -30,11 +29,11 @@ struct ServerDashboardView: View {
             HStack(spacing: 16) {
                 ZStack {
                     Circle()
-                        .fill(statusColor.opacity(0.15))
+                        .fill(store.serverState.statusColor.opacity(0.15))
                         .frame(width: 48, height: 48)
                     Image(systemName: store.isServerRunning ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
                         .font(.title2)
-                        .foregroundStyle(statusColor)
+                        .foregroundStyle(store.serverState.statusColor)
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -74,8 +73,8 @@ struct ServerDashboardView: View {
         GroupBox("手机连接地址（iOS 鱼听 App 填入以下地址）") {
             VStack(alignment: .leading, spacing: 10) {
                 addressRow(
-                    title: "手机推荐连接",
-                    subtitle: store.lanAddresses.first.map { "物理网卡 \($0.interface)" } ?? "未检测到局域网网卡",
+                    title: String(localized: "手机推荐连接"),
+                    subtitle: store.lanAddresses.first.map { String(localized: "物理网卡 \($0.interface)") } ?? String(localized: "未检测到局域网网卡"),
                     url: store.primaryConnectURL,
                     highlighted: true
                 )
@@ -83,8 +82,8 @@ struct ServerDashboardView: View {
                 Divider()
 
                 addressRow(
-                    title: "本机回环地址",
-                    subtitle: "本机调试 / 浏览器校验",
+                    title: String(localized: "本机回环地址"),
+                    subtitle: String(localized: "本机调试 / 浏览器校验"),
                     url: store.localConnectURL,
                     highlighted: false
                 )
@@ -93,8 +92,8 @@ struct ServerDashboardView: View {
                     Divider()
                     ForEach(store.lanAddresses.dropFirst()) { item in
                         addressRow(
-                            title: "备用网卡 \(item.interface)",
-                            subtitle: "局域网备用地址",
+                            title: String(localized: "备用网卡 \(item.interface)"),
+                            subtitle: String(localized: "局域网备用地址"),
                             url: "http://\(item.ip):\(store.effectivePort)",
                             highlighted: false
                         )
@@ -120,19 +119,9 @@ struct ServerDashboardView: View {
                 .foregroundStyle(highlighted ? BrandPalette.clownfishOrange : .primary)
                 .textSelection(.enabled)
 
-            Button {
-                store.copyToPasteboard(url)
-                copiedAddress = url
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                    if copiedAddress == url {
-                        copiedAddress = nil
-                    }
-                }
-            } label: {
-                Label(copiedAddress == url ? "已复制" : "复制", systemImage: copiedAddress == url ? "checkmark" : "doc.on.doc")
+            CopyAddressButton(value: url) {
+                store.copyToPasteboard($0)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
         }
     }
 
@@ -237,7 +226,7 @@ struct ServerDashboardView: View {
                         Spacer()
                     }
                 } else {
-                    VStack(spacing: 0) {
+                    LazyVStack(spacing: 0) {
                         ForEach(store.requestLogs.prefix(50)) { entry in
                             HStack(spacing: 10) {
                                 Text(Formatters.timestamp(entry.timestamp))
@@ -293,24 +282,14 @@ struct ServerDashboardView: View {
     }
 
     private func pickAudiobooksDirectory() {
-        let panel = NSOpenPanel()
-        panel.title = "选择有声书书库目录"
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: store.config.audiobooksDir)
-        if panel.runModal() == .OK, let url = panel.url {
+        if let url = FilePanelHelper.pick(
+            title: String(localized: "选择有声书书库目录"),
+            chooseDirectories: true,
+            chooseFiles: false,
+            initialDirectory: URL(fileURLWithPath: store.config.audiobooksDir)
+        ) {
             store.config.audiobooksDir = url.path
             store.restartServer()
-        }
-    }
-
-    private var statusColor: Color {
-        switch store.serverState {
-        case .running: return .green
-        case .starting: return .orange
-        case .failed: return .red
-        case .stopped: return .gray
         }
     }
 
@@ -321,23 +300,23 @@ struct ServerDashboardView: View {
 
     private var statusTitle: String {
         switch store.serverState {
-        case .running(let port): return "鱼听局域网书库服务运行中（端口 \(port)）"
-        case .starting: return "正在启动局域网书库服务..."
-        case .failed: return "局域网服务启动受阻"
-        case .stopped: return "局域网书库服务已停止"
+        case .running(let port): return String(localized: "鱼听局域网书库服务运行中（端口 \(port)）")
+        case .starting: return String(localized: "正在启动局域网书库服务...")
+        case .failed: return String(localized: "局域网服务启动受阻")
+        case .stopped: return String(localized: "局域网书库服务已停止")
         }
     }
 
     private var statusDetail: String {
         switch store.serverState {
         case .running:
-            return "共发现 \(store.books.count) 本有声书，支持 Range 断点续传与 iOS 增量离线同步。"
+            return String(localized: "共发现 \(store.books.count) 本有声书，支持 Range 断点续传与 iOS 增量离线同步。")
         case .starting:
-            return "正在绑定本地 TCP 端口并扫描书库..."
+            return String(localized: "正在绑定本地 TCP 端口并扫描书库...")
         case .failed(let msg):
             return msg
         case .stopped:
-            return "点击右侧「启动服务」即可恢复 iOS 端同步。"
+            return String(localized: "点击右侧「启动服务」即可恢复 iOS 端同步。")
         }
     }
 }

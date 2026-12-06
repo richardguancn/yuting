@@ -7,6 +7,14 @@ enum SidebarTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
+    var displayName: String {
+        switch self {
+        case .server: return String(localized: "局域网服务")
+        case .workshop: return String(localized: "书库与合成")
+        case .models: return String(localized: "模型与配置")
+        }
+    }
+
     var systemImage: String {
         switch self {
         case .server: return "antenna.radiowaves.left.and.right"
@@ -23,7 +31,7 @@ struct MainWindowView: View {
     var body: some View {
         NavigationSplitView {
             List(SidebarTab.allCases, selection: $selectedTab) { tab in
-                Label(tab.rawValue, systemImage: tab.systemImage)
+                Label(tab.displayName, systemImage: tab.systemImage)
                     .tag(tab)
             }
             .listStyle(.sidebar)
@@ -49,7 +57,7 @@ struct MainWindowView: View {
             Divider()
             HStack(spacing: 8) {
                 Circle()
-                    .fill(statusDotColor)
+                    .fill(store.serverState.statusColor)
                     .frame(width: 8, height: 8)
                 Text(statusText)
                     .font(.caption)
@@ -61,7 +69,7 @@ struct MainWindowView: View {
                 HStack(spacing: 6) {
                     ProgressView()
                         .controlSize(.mini)
-                    Text(prog.chapterId.isEmpty ? prog.taskKind.rawValue : "合成 \(prog.chapterId)")
+                    Text(prog.chapterId.isEmpty ? prog.taskKind.displayName : String(localized: "合成 \(prog.chapterId)"))
                         .font(.caption2)
                         .foregroundStyle(BrandPalette.clownfishOrange)
                         .lineLimit(1)
@@ -72,21 +80,12 @@ struct MainWindowView: View {
         .padding(.bottom, 10)
     }
 
-    private var statusDotColor: Color {
-        switch store.serverState {
-        case .running: return .green
-        case .starting: return .orange
-        case .failed: return .red
-        case .stopped: return .gray
-        }
-    }
-
     private var statusText: String {
         switch store.serverState {
-        case .running(let port): return "服务运行中 :\(port)"
-        case .starting: return "正在启动服务..."
-        case .failed: return "服务启动失败"
-        case .stopped: return "服务已停止"
+        case .running(let port): return String(localized: "服务运行中 :\(port)")
+        case .starting: return String(localized: "正在启动服务...")
+        case .failed: return String(localized: "服务启动失败")
+        case .stopped: return String(localized: "服务已停止")
         }
     }
 }

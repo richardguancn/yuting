@@ -20,6 +20,49 @@ struct BookSearchResult: Sendable {
     let truncated: Bool
 }
 
+/// 内存常驻全文倒排索引协调器（按章节 mtime 自动增量更新）。
+private actor SearchIndexCoordinator {
+    static let shared = SearchIndexCoordinator()
+    private let index = BookSearchIndex()
+
+    func search(
+        query: String,
+        books: [BookManifest],
+        rootDirectory: URL,
+        onlyChapterId: String?,
+        maxTotalHits: Int
+    ) -> [IndexedSearchHit] {
+        var sources: [BookChapterSource] = []
+        for book in books {
+            let bookDir = rootDirectory.appendingPathComponent(book.bookId, isDirectory: true)
+            for chapter in book.chapters {
+                let alignURL = bookDir.appendingPathComponent(chapter.alignmentFile)
+                if FileManager.default.fileExists(atPath: alignURL.path) {
+                    sources.append(BookChapterSource(
+                        bookId: book.bookId,
+                        bookTitle: book.title,
+                        chapterId: chapter.id,
+                        chapterTitle: chapter.title,
+                        chapterIndex: chapter.index,
+                        alignmentURL: alignURL
+                    ))
+                }
+            }
+        }
+        index.sync(chapters: sources)
+
+        let rawHits = index.search(
+            query: query,
+            bookId: books.count == 1 ? books[0].bookId : nil,
+            maxResults: maxTotalHits * 2
+        )
+        if let onlyChapterId {
+            return Array(rawHits.filter { $0.record.chapterId == onlyChapterId }.prefix(maxTotalHits))
+        }
+        return Array(rawHits.prefix(maxTotalHits))
+    }
+}
+
 enum BookContentSearchService {
     static func search(
         query: String,
@@ -41,117 +84,66 @@ enum BookContentSearchService {
             return BookSearchResult(matchedBooks: [], hits: [], truncated: false)
         }
 
-        return await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let decoder = JSONDecoder()
-
-            var matchedBooks: [BookManifest] = []
-            if onlyChapterId == nil && books.count > 1 {
-                for book in books {
-                    if Task.isCancelled { break }
-                    let matchTitle = keywords.allSatisfy { book.title.localizedCaseInsensitiveContains($0) }
-                    let matchAuthor = keywords.allSatisfy { book.author.localizedCaseInsensitiveContains($0) }
-                    if matchTitle || matchAuthor {
-                        matchedBooks.append(book)
-                    }
+        var matchedBooks: [BookManifest] = []
+        if onlyChapterId == nil && books.count > 1 {
+            for book in books {
+                let matchTitle = keywords.allSatisfy { book.title.localizedCaseInsensitiveContains($0) }
+                let matchAuthor = keywords.allSatisfy { book.author.localizedCaseInsensitiveContains($0) }
+                if matchTitle || matchAuthor {
+                    matchedBooks.append(book)
                 }
             }
+        }
 
-            var hits: [BookSearchHit] = []
-            var truncated = false
+        let indexedHits = await SearchIndexCoordinator.shared.search(
+            query: trimmed,
+            books: books,
+            rootDirectory: rootDirectory,
+            onlyChapterId: onlyChapterId,
+            maxTotalHits: maxTotalHits + 1
+        )
+        guard !Task.isCancelled else {
+            return BookSearchResult(matchedBooks: [], hits: [], truncated: false)
+        }
 
-            outer: for book in books {
-                if Task.isCancelled { break }
-                let bookDir = rootDirectory.appendingPathComponent(book.bookId, isDirectory: true)
+        let bookMap = Dictionary(books.map { ($0.bookId, $0) }, uniquingKeysWith: { first, _ in first })
+        var chapterCounts: [String: Int] = [:]
+        var hits: [BookSearchHit] = []
+        var truncated = indexedHits.count > maxTotalHits
 
-                for chapter in book.chapters {
-                    if Task.isCancelled { break outer }
-                    if let onlyChapterId, chapter.id != onlyChapterId {
-                        continue
-                    }
-
-                    let alignURL = bookDir.appendingPathComponent(chapter.alignmentFile)
-                    guard fm.fileExists(atPath: alignURL.path),
-                          let data = try? Data(contentsOf: alignURL),
-                          let alignment = try? decoder.decode(ChapterAlignment.self, from: data) else {
-                        continue
-                    }
-
-                    var chapterHits = 0
-                    for paragraph in alignment.paragraphs {
-                        if Task.isCancelled { break outer }
-                        for sentence in paragraph.sentences {
-                            let text = sentence.displayText
-                            guard keywords.allSatisfy({ text.localizedCaseInsensitiveContains($0) }) else {
-                                continue
-                            }
-
-                            let snippet = makeSnippet(from: text, keywords: keywords, contextRadius: 36)
-                            let hit = BookSearchHit(
-                                id: "\(book.bookId)_\(chapter.id)_\(sentence.id)",
-                                bookId: book.bookId,
-                                bookTitle: book.title,
-                                bookAuthor: book.author,
-                                chapterId: chapter.id,
-                                chapterTitle: chapter.title,
-                                paragraphId: paragraph.id,
-                                sentenceId: sentence.id,
-                                audioStartMs: sentence.startMs,
-                                snippet: snippet
-                            )
-                            hits.append(hit)
-                            chapterHits += 1
-
-                            if hits.count >= maxTotalHits {
-                                truncated = true
-                                break outer
-                            }
-                            if chapterHits >= maxHitsPerChapter {
-                                break
-                            }
-                        }
-                        if chapterHits >= maxHitsPerChapter {
-                            break
-                        }
-                    }
-                }
+        for item in indexedHits {
+            let rec = item.record
+            let chKey = "\(rec.bookId)#\(rec.chapterId)"
+            let curCount = chapterCounts[chKey, default: 0]
+            if curCount >= maxHitsPerChapter {
+                continue
             }
+            chapterCounts[chKey] = curCount + 1
 
-            return BookSearchResult(
-                matchedBooks: matchedBooks,
-                hits: hits,
-                truncated: truncated
-            )
-        }.value
-    }
-
-    private static func makeSnippet(from text: String, keywords: [String], contextRadius: Int) -> String {
-        guard text.count > contextRadius * 2 + 12 else { return text }
-
-        let anchorRange = keywords
-            .compactMap { text.range(of: $0, options: [.caseInsensitive]) }
-            .min { $0.lowerBound < $1.lowerBound }
-
-        guard let anchorRange else {
-            let endIdx = text.index(text.startIndex, offsetBy: min(text.count, contextRadius * 2))
-            return String(text[..<endIdx]) + "…"
+            let book = bookMap[rec.bookId]
+            hits.append(BookSearchHit(
+                id: "\(rec.bookId)_\(rec.chapterId)_\(rec.sentenceId)",
+                bookId: rec.bookId,
+                bookTitle: book?.title ?? rec.bookTitle,
+                bookAuthor: book?.author ?? "",
+                chapterId: rec.chapterId,
+                chapterTitle: rec.chapterTitle,
+                paragraphId: rec.paragraphId,
+                sentenceId: rec.sentenceId,
+                audioStartMs: rec.startMs,
+                snippet: item.snippet
+            ))
+            if hits.count >= maxTotalHits {
+                truncated = true
+                break
+            }
         }
 
-        let startOffset = text.distance(from: text.startIndex, to: anchorRange.lowerBound)
-        let beginOffset = max(0, startOffset - contextRadius)
-        let endOffset = min(text.count, beginOffset + contextRadius * 2 + keywords[0].count)
-
-        let beginIdx = text.index(text.startIndex, offsetBy: beginOffset)
-        let endIdx = text.index(text.startIndex, offsetBy: endOffset)
-
-        var result = String(text[beginIdx..<endIdx])
-        if beginOffset > 0 {
-            result = "…" + result
-        }
-        if endOffset < text.count {
-            result += "…"
-        }
-        return result
+        return BookSearchResult(
+            matchedBooks: matchedBooks,
+            hits: hits,
+            truncated: truncated
+        )
     }
 
     static func highlightedSnippet(

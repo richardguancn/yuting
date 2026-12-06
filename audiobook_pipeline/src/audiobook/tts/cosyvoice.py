@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
+from ..i18n import t
 from .base import SynthesisResult
 
 
@@ -97,13 +98,13 @@ def prepare_cosyvoice(source: Path | None = None) -> tuple[Path, Path]:
                 and all((model / name).is_file() for name in _MODEL_FILES)):
             return python, model
 
-        print("正在准备 CosyVoice 3 RL 本地模型…", flush=True)
+        print(t("cosyvoice.preparing"), flush=True)
         _prepare_source(runtime, "source", "QwenAudio/CosyVoice", _COSYVOICE_REVISION, "cosyvoice")
         _prepare_source(runtime, "matcha", "shivammehta25/Matcha-TTS", _MATCHA_REVISION, "matcha")
         if not python.is_file():
             uv = shutil.which("uv")
             if not uv:
-                raise RuntimeError("安装 CosyVoice 3 RL 需要 uv，请检查鱼听的运行环境。")
+                raise RuntimeError(t("cosyvoice.uv_missing_install"))
             subprocess.run([uv, "venv", "--python", "3.11", str(python.parents[1])], check=True)
 
         env = _worker_env(runtime)
@@ -112,7 +113,7 @@ def prepare_cosyvoice(source: Path | None = None) -> tuple[Path, Path]:
         except subprocess.CalledProcessError:
             uv = shutil.which("uv")
             if not uv:
-                raise RuntimeError("CosyVoice 3 RL 的运行环境需要修复，请检查 uv。") from None
+                raise RuntimeError(t("cosyvoice.uv_missing_repair")) from None
             subprocess.run([
                 uv, "pip", "install", "--cache-dir", str(runtime / "uv-cache"),
                 "--python", str(python), *_REQUIREMENTS,
@@ -130,7 +131,7 @@ def prepare_cosyvoice(source: Path | None = None) -> tuple[Path, Path]:
 
         with (source / "llm.rl.pt").open("rb") as weights:
             if hashlib.file_digest(weights, "sha256").hexdigest() != _RL_SHA256:
-                raise ValueError("CosyVoice 3 RL 权重校验失败，请检查模型来源。")
+                raise ValueError(t("cosyvoice.checksum_failed"))
 
         with tempfile.TemporaryDirectory(prefix="prepare-", dir=runtime) as folder:
             staged = Path(folder) / "model"
@@ -194,17 +195,17 @@ class CosyVoiceProvider:
             process.stdin.flush()
             line = process.stdout.readline()
         except (BrokenPipeError, OSError) as error:
-            raise RuntimeError("CosyVoice 3 RL 进程中断，请查看合成日志。") from error
+            raise RuntimeError(t("cosyvoice.pipe_broken")) from error
         if not line:
-            raise RuntimeError("CosyVoice 3 RL 已停止，请查看合成日志。")
+            raise RuntimeError(t("cosyvoice.stopped"))
         response = json.loads(line)
         if response.get("error"):
-            raise RuntimeError(f"CosyVoice 3 RL 合成失败：{response['error']}")
+            raise RuntimeError(t("cosyvoice.synth_failed", error=response["error"]))
         audio, rate = sf.read(output, dtype="float32")
         output.unlink()
         if (rate != self.sample_rate or audio.ndim != 1 or not audio.size
                 or not np.isfinite(audio).all() or not np.any(audio)):
-            raise RuntimeError("CosyVoice 3 RL 生成的音频无效。")
+            raise RuntimeError(t("cosyvoice.invalid_audio"))
         return SynthesisResult(audio, rate)
 
     def unload(self) -> None:

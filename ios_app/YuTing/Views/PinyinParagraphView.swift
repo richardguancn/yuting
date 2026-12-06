@@ -180,6 +180,7 @@ private struct PinyinParagraphRepresentable: UIViewRepresentable {
     }
 }
 
+@MainActor
 private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
     private struct SourceCell {
         let origin: String
@@ -189,6 +190,7 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
         let isWhitespace: Bool
         let isNoLineStart: Bool
         let isNoLineEnd: Bool
+        let isLineBreak: Bool
         let sentence: SentenceItem
         let sentenceCharStart: Int
         let sentenceCharEnd: Int
@@ -223,14 +225,27 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
 
     private var sourceCells: [SourceCell] = []
     private var laidOutCells: [LaidOutCell] = []
+    private var sentenceBoundingBoxes: [String: [CGRect]] = [:]
     private var layoutWidth: CGFloat = 0
     private var layoutHeight: CGFloat = 0
     private var hanziFont: UIFont = UIFont.systemFont(ofSize: 24)
     private var basePinyinFont: UIFont = PinyinFont.uiFont(size: 12)
 
     private var currentSentenceSignature: String = ""
+    private var annotationGeneration: UInt64 = 0
+    private var pendingAsyncTask: Task<Void, Never>?
     private let horizontalInset: CGFloat = 4
     private let verticalInset: CGFloat = 4
+
+    /// 跨实例共享字形宽测量缓存（纯主线程访问，上限 8000 条防内存增长）
+    private static var textWidthCache: [String: CGFloat] = [:]
+
+    private static let sharedCenterParagraphStyle: NSMutableParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        style.lineBreakMode = .byClipping
+        return style
+    }()
 
     private static let noLineStartChars: Set<String> = [
         "，", "。", "！", "？", "、", "；", "：", "》", "”", "’", "）", "】", "…", "—",
@@ -256,6 +271,10 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        pendingAsyncTask?.cancel()
     }
 
     func configure(
@@ -291,11 +310,10 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
             || self.showPinyin != showPinyin
             || self.isChildMode != isChildMode
 
-        let visualChanged = contentChanged
-            || self.activeSentenceId != activeSentenceId
-            || self.activeSpokenCharIndex != activeSpokenCharIndex
-            || self.theme != theme
-            || self.textColorOverride != textColorOverride
+        let oldActiveSentenceId = self.activeSentenceId
+        let oldSpokenIdx = self.activeSpokenCharIndex
+        let themeOrColorChanged = self.theme != theme || self.textColorOverride != textColorOverride
+        let activeHighlightChanged = oldActiveSentenceId != activeSentenceId || oldSpokenIdx != activeSpokenCharIndex
 
         self.paragraphKind = paragraphKind
         self.sentences = sentences
@@ -313,11 +331,55 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
             rebuildSourceCells()
             layoutWidth = 0
             invalidateIntrinsicContentSize()
+            setNeedsDisplay()
+        } else if themeOrColorChanged {
+            setNeedsDisplay()
+        } else if activeHighlightChanged {
+            // 仅刷新变化句/字的局部脏矩形，显著减少 60Hz 跟读重绘像素面积
+            if let dirty = computeDirtyHighlightRect(
+                oldSentenceId: oldActiveSentenceId,
+                oldCharIndex: oldSpokenIdx,
+                newSentenceId: activeSentenceId,
+                newCharIndex: activeSpokenCharIndex
+            ) {
+                setNeedsDisplay(dirty)
+            } else {
+                setNeedsDisplay()
+            }
+        }
+    }
+
+    private func computeDirtyHighlightRect(
+        oldSentenceId: String?,
+        oldCharIndex: Int?,
+        newSentenceId: String?,
+        newCharIndex: Int?
+    ) -> CGRect? {
+        guard !laidOutCells.isEmpty else { return nil }
+        var dirty: CGRect? = nil
+        func unionRect(_ rect: CGRect) {
+            dirty = dirty?.union(rect) ?? rect
         }
 
-        if visualChanged {
-            setNeedsDisplay()
+        if oldSentenceId != newSentenceId {
+            if let old = oldSentenceId, let boxes = sentenceBoundingBoxes[old] {
+                boxes.forEach { unionRect($0) }
+            }
+            if let new = newSentenceId, let boxes = sentenceBoundingBoxes[new] {
+                boxes.forEach { unionRect($0) }
+            }
+        } else if let sId = newSentenceId {
+            for cell in laidOutCells where cell.source.sentence.id == sId {
+                let start = cell.source.sentenceCharStart
+                let end = cell.source.sentenceCharEnd
+                let matchedOld = oldCharIndex.map { $0 >= start && $0 < end } ?? false
+                let matchedNew = newCharIndex.map { $0 >= start && $0 < end } ?? false
+                if matchedOld != matchedNew {
+                    unionRect(cell.cellRect.insetBy(dx: -4, dy: -4))
+                }
+            }
         }
+        return dirty?.insetBy(dx: -6, dy: -6)
     }
 
     private func resolvedHanziFont() -> UIFont {
@@ -345,63 +407,39 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
         let pySize = max(11.0, round(hanziFont.pointSize * 0.44))
         basePinyinFont = PinyinFont.uiFont(size: pySize)
 
+        pendingAsyncTask?.cancel()
+        annotationGeneration &+= 1
+        let targetGen = annotationGeneration
+
         var cells: [SourceCell] = []
+        var missingSentences: [(text: String, spokenText: String?)] = []
+
         for (sIdx, sentence) in sentences.enumerated() {
-            let tokens = PinyinService.shared.annotate(sentence: sentence)
-            var idx = 0
-            var charCursor = 0
-
-            while idx < tokens.count {
-                let tk = tokens[idx]
-                let chStr = tk.origin
-                let isASCIIWord = !tk.isChinese && Self.isAsciiWordChar(chStr)
-
-                if isASCIIWord {
-                    var word = chStr
-                    let startOffset = charCursor
-                    charCursor += chStr.count
-                    var next = idx + 1
-                    while next < tokens.count && !tokens[next].isChinese && Self.isAsciiWordChar(tokens[next].origin) {
-                        word += tokens[next].origin
-                        charCursor += tokens[next].origin.count
-                        next += 1
+            let tokens: [PinyinToken]
+            if showPinyin {
+                if let cached = PinyinService.shared.cachedAnnotate(text: sentence.displayText, spokenText: sentence.spokenText) {
+                    tokens = cached
+                } else {
+                    missingSentences.append((text: sentence.displayText, spokenText: sentence.spokenText))
+                    // 无阻塞占位：先按单字符拆出立即完成首帧布局并支持首帧识字点击，后台算完拼音后自动补全
+                    tokens = sentence.displayText.map { ch in
+                        let str = String(ch)
+                        let isHans = ch.unicodeScalars.first.map { $0.properties.isIdeographic } ?? false
+                        return PinyinToken(origin: str, pinyin: "", isChinese: isHans)
                     }
-                    cells.append(SourceCell(
-                        origin: word,
-                        pinyin: "",
-                        isChinese: false,
-                        isPunctuation: false,
-                        isWhitespace: false,
-                        isNoLineStart: false,
-                        isNoLineEnd: false,
-                        sentence: sentence,
-                        sentenceCharStart: startOffset,
-                        sentenceCharEnd: charCursor
-                    ))
-                    idx = next
-                    continue
                 }
-
-                let startOffset = charCursor
-                charCursor += chStr.count
-                let isWhite = chStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let isPunct = !tk.isChinese && Self.punctuationSet.contains(chStr)
-                cells.append(SourceCell(
-                    origin: chStr,
-                    pinyin: tk.pinyin,
-                    isChinese: tk.isChinese,
-                    isPunctuation: isPunct,
-                    isWhitespace: isWhite,
-                    isNoLineStart: Self.noLineStartChars.contains(chStr),
-                    isNoLineEnd: Self.noLineEndChars.contains(chStr),
-                    sentence: sentence,
-                    sentenceCharStart: startOffset,
-                    sentenceCharEnd: charCursor
-                ))
-                idx += 1
+            } else {
+                // 不显示拼音时也保持逐字可点查（查字时再由 PinyinService 计算）
+                tokens = sentence.displayText.map { ch in
+                    let str = String(ch)
+                    let isHans = ch.unicodeScalars.first.map { $0.properties.isIdeographic } ?? false
+                    return PinyinToken(origin: str, pinyin: "", isChinese: isHans)
+                }
             }
 
+            appendTokens(tokens, sentence: sentence, into: &cells)
             if sIdx + 1 < sentences.count {
+                let tailCount = sentence.displayText.count
                 cells.append(SourceCell(
                     origin: " ",
                     pinyin: "",
@@ -410,19 +448,108 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
                     isWhitespace: true,
                     isNoLineStart: false,
                     isNoLineEnd: false,
+                    isLineBreak: false,
                     sentence: sentence,
-                    sentenceCharStart: max(0, charCursor - 1),
-                    sentenceCharEnd: charCursor
+                    sentenceCharStart: max(0, tailCount - 1),
+                    sentenceCharEnd: tailCount
                 ))
             }
         }
         self.sourceCells = cells
+
+        if showPinyin && !missingSentences.isEmpty {
+            let capturedSig = currentSentenceSignature
+            pendingAsyncTask = Task { [weak self] in
+                _ = await PinyinService.shared.annotateAsync(items: missingSentences)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self,
+                          self.annotationGeneration == targetGen,
+                          self.currentSentenceSignature == capturedSig else { return }
+                    self.rebuildSourceCells()
+                    self.layoutWidth = 0
+                    self.invalidateIntrinsicContentSize()
+                    self.setNeedsDisplay()
+                }
+            }
+        }
+    }
+
+    private func appendTokens(_ tokens: [PinyinToken], sentence: SentenceItem, into cells: inout [SourceCell]) {
+        var idx = 0
+        var charCursor = 0
+        while idx < tokens.count {
+            let tk = tokens[idx]
+            let chStr = tk.origin
+            let isASCIIWord = !tk.isChinese && Self.isAsciiWordChar(chStr)
+
+            if isASCIIWord {
+                var word = chStr
+                let startOffset = charCursor
+                charCursor += chStr.count
+                var next = idx + 1
+                // 将长 ASCII 串按最多 14 字符分组，避免超长 URL/标识符溢出单行宽度导致右端裁切
+                while next < tokens.count && !tokens[next].isChinese && Self.isAsciiWordChar(tokens[next].origin) && word.count < 14 {
+                    word += tokens[next].origin
+                    charCursor += tokens[next].origin.count
+                    next += 1
+                }
+                cells.append(SourceCell(
+                    origin: word,
+                    pinyin: "",
+                    isChinese: false,
+                    isPunctuation: false,
+                    isWhitespace: false,
+                    isNoLineStart: false,
+                    isNoLineEnd: false,
+                    isLineBreak: false,
+                    sentence: sentence,
+                    sentenceCharStart: startOffset,
+                    sentenceCharEnd: charCursor
+                ))
+                idx = next
+                continue
+            }
+
+            let startOffset = charCursor
+            charCursor += chStr.count
+            let isLineBreak = chStr == "\n"
+            let isWhite = !isLineBreak && chStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let isPunct = !tk.isChinese && Self.punctuationSet.contains(chStr)
+            cells.append(SourceCell(
+                origin: chStr,
+                pinyin: tk.pinyin,
+                isChinese: tk.isChinese,
+                isPunctuation: isPunct,
+                isWhitespace: isWhite,
+                isNoLineStart: Self.noLineStartChars.contains(chStr),
+                isNoLineEnd: Self.noLineEndChars.contains(chStr),
+                isLineBreak: isLineBreak,
+                sentence: sentence,
+                sentenceCharStart: startOffset,
+                sentenceCharEnd: charCursor
+            ))
+            idx += 1
+        }
     }
 
     private static func isAsciiWordChar(_ s: String) -> Bool {
         guard s.count == 1, let scalar = s.unicodeScalars.first, scalar.isASCII else { return false }
         let v = scalar.value
         return (48...57).contains(v) || (65...90).contains(v) || (97...122).contains(v)
+    }
+
+    private static func measureWidth(_ text: String, font: UIFont) -> CGFloat {
+        let key = "\(font.fontName)|\(Int(font.pointSize * 10))|\(text)"
+        if let cached = textWidthCache[key] {
+            return cached
+        }
+        let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        if textWidthCache.count > 8000 {
+            textWidthCache.removeAll(keepingCapacity: true)
+        }
+        textWidthCache[key] = width
+        return width
     }
 
     func measureSize(forWidth width: CGFloat) -> CGSize {
@@ -453,11 +580,12 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
 
         guard !sourceCells.isEmpty else {
             laidOutCells = []
+            sentenceBoundingBoxes = [:]
             layoutHeight = verticalInset * 2 + hanziFont.lineHeight
             return
         }
 
-        let maxX = safeWidth - horizontalInset
+        let contentMaxWidth = max(40, safeWidth - horizontalInset * 2)
         let hanziLineH = ceil(hanziFont.lineHeight)
         let pinyinLineH: CGFloat = showPinyin ? ceil(basePinyinFont.lineHeight) : 0
         let pyHzGap: CGFloat = showPinyin ? 2.5 : 0
@@ -474,102 +602,77 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
             let gapAfter: CGFloat
         }
 
-        // 先为每个单元测算标准尺寸（超宽音节自动微缩）
         var pending: [PendingItem] = []
         pending.reserveCapacity(sourceCells.count)
         let minPySize = max(9.5, basePinyinFont.pointSize * 0.78)
 
         for cell in sourceCells {
+            if cell.isLineBreak {
+                pending.append(PendingItem(cell: cell, cellW: 0, pyFont: basePinyinFont, gapAfter: 0))
+                continue
+            }
             if cell.isWhitespace {
                 let w = ceil(hanziFont.pointSize * 0.28)
                 pending.append(PendingItem(cell: cell, cellW: w, pyFont: basePinyinFont, gapAfter: 0))
                 continue
             }
 
-            let hzSize = (cell.origin as NSString).size(withAttributes: [.font: hanziFont])
-            let hzW = ceil(hzSize.width)
+            let hzW = Self.measureWidth(cell.origin, font: hanziFont)
 
             if showPinyin && cell.isChinese && !cell.pinyin.isEmpty {
                 var chosenFont = basePinyinFont
-                var pyW = ceil((cell.pinyin as NSString).size(withAttributes: [.font: chosenFont]).width)
+                var pyW = Self.measureWidth(cell.pinyin, font: chosenFont)
                 let maxAllowedWithoutShrink = max(hzW * 1.22, hanziFont.pointSize * 1.15)
                 if pyW > maxAllowedWithoutShrink && pyW > 0 {
                     let ratio = maxAllowedWithoutShrink / pyW
                     let shrunkSize = max(minPySize, floor(basePinyinFont.pointSize * ratio * 10) / 10)
                     chosenFont = PinyinFont.uiFont(size: shrunkSize)
-                    pyW = ceil((cell.pinyin as NSString).size(withAttributes: [.font: chosenFont]).width)
+                    pyW = Self.measureWidth(cell.pinyin, font: chosenFont)
                 }
-                let cellW = max(hzW, pyW) + 2.0
+                let cellW = min(contentMaxWidth, max(hzW, pyW) + 2.0)
                 pending.append(PendingItem(cell: cell, cellW: cellW, pyFont: chosenFont, gapAfter: normalGap))
             } else if cell.isPunctuation {
-                let minPunctW = max(hzW, hanziFont.pointSize * (showPinyin ? 0.62 : 0.48))
+                let minPunctW = min(contentMaxWidth, max(hzW, hanziFont.pointSize * (showPinyin ? 0.62 : 0.48)))
                 pending.append(PendingItem(cell: cell, cellW: minPunctW, pyFont: basePinyinFont, gapAfter: punctGap))
             } else {
-                let cellW = hzW + (showPinyin ? 1.5 : 0.4)
+                let cellW = min(contentMaxWidth, hzW + (showPinyin ? 1.5 : 0.4))
                 pending.append(PendingItem(cell: cell, cellW: cellW, pyFont: basePinyinFont, gapAfter: normalGap * 0.7))
             }
         }
 
-        // 分行与标点避头尾
-        var lines: [[PendingItem]] = [[]]
-        var curX = horizontalInset
-
-        for (i, item) in pending.enumerated() {
-            if item.cell.origin == "\n" {
-                lines.append([])
-                curX = horizontalInset
-                continue
-            }
-
-            // 行首跳过纯空格
-            if lines[lines.count - 1].isEmpty && item.cell.isWhitespace {
-                continue
-            }
-
-            let willOverflow = (curX + item.cellW) > maxX
-            if willOverflow && !lines[lines.count - 1].isEmpty {
-                if item.cell.isNoLineStart {
-                    // 若只轻微溢出，保留在本行末尾；否则将前一格一起带入新行
-                    if curX + item.cellW <= maxX + hanziFont.pointSize * 0.55 {
-                        lines[lines.count - 1].append(item)
-                        curX += item.cellW + item.gapAfter
-                        continue
-                    } else if let prev = lines[lines.count - 1].last, !prev.cell.isNoLineEnd && !prev.cell.isWhitespace {
-                        lines[lines.count - 1].removeLast()
-                        lines.append([prev, item])
-                        curX = horizontalInset + prev.cellW + prev.gapAfter + item.cellW + item.gapAfter
-                        continue
-                    }
-                }
-                lines.append([item])
-                curX = horizontalInset + item.cellW + item.gapAfter
-            } else {
-                // 避行尾：左引号/左书名号等不孤立留在本行最末
-                if item.cell.isNoLineEnd && !lines[lines.count - 1].isEmpty && i + 1 < pending.count {
-                    let nextW = pending[i + 1].cellW
-                    if curX + item.cellW + item.gapAfter + nextW > maxX {
-                        lines.append([item])
-                        curX = horizontalInset + item.cellW + item.gapAfter
-                        continue
-                    }
-                }
-                lines[lines.count - 1].append(item)
-                curX += item.cellW + item.gapAfter
-            }
+        // 过滤行首纯空格后再交由经 PBT 证明满足元素守恒与无中间空行不变量的 PinyinLineBreaker 进行排版
+        let filteredPending: [PendingItem] = pending.compactMap { item in
+            item // 行首空白在排布时保留在非行首作为分词空格即可
         }
-
-        while lines.last?.isEmpty == true && lines.count > 1 {
-            lines.removeLast()
+        let breakUnits = filteredPending.map { item in
+            PinyinBreakableUnit(
+                width: Double(item.cellW + item.gapAfter),
+                isNoLineStart: item.cell.isNoLineStart,
+                isNoLineEnd: item.cell.isNoLineEnd,
+                isLineBreak: item.cell.isLineBreak
+            )
         }
+        let brokenLines = PinyinLineBreaker.layout(
+            units: breakUnits,
+            maxWidth: Double(contentMaxWidth),
+            firstLineIndent: 0,
+            itemSpacing: 0
+        )
 
-        // 生成最终坐标
         var laidOut: [LaidOutCell] = []
-        laidOut.reserveCapacity(pending.count)
+        laidOut.reserveCapacity(filteredPending.count)
+        var lineBuckets: [String: [Int: (minX: CGFloat, maxX: CGFloat, minY: CGFloat, maxY: CGFloat)]] = [:]
 
-        for (lineIdx, row) in lines.enumerated() {
+        for (lineIdx, brokenLine) in brokenLines.enumerated() {
             var x = horizontalInset
             let topY = verticalInset + CGFloat(lineIdx) * rowStep
-            for item in row {
+            var hadNonWhitespaceOnLine = false
+            for itemIndex in brokenLine.indices {
+                let item = filteredPending[itemIndex]
+                if item.cell.isLineBreak { continue }
+                if !hadNonWhitespaceOnLine && item.cell.isWhitespace { continue }
+                hadNonWhitespaceOnLine = true
+
                 let cellRect = CGRect(x: x, y: topY, width: item.cellW, height: rowHeight)
                 let pinyinRect = CGRect(x: x - 1, y: topY, width: item.cellW + 2, height: pinyinLineH)
                 let hanziRect = CGRect(x: x, y: topY + pinyinLineH + pyHzGap, width: item.cellW, height: hanziLineH)
@@ -581,12 +684,38 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
                     hanziRect: hanziRect,
                     pinyinFont: item.pyFont
                 ))
+
+                if !item.cell.isWhitespace {
+                    let sId = item.cell.sentence.id
+                    var byLine = lineBuckets[sId] ?? [:]
+                    if let existing = byLine[lineIdx] {
+                        byLine[lineIdx] = (
+                            min(existing.minX, cellRect.minX - 3),
+                            max(existing.maxX, cellRect.maxX + 3),
+                            min(existing.minY, cellRect.minY - 2),
+                            max(existing.maxY, cellRect.maxY + 2)
+                        )
+                    } else {
+                        byLine[lineIdx] = (cellRect.minX - 3, cellRect.maxX + 3, cellRect.minY - 2, cellRect.maxY + 2)
+                    }
+                    lineBuckets[sId] = byLine
+                }
+
                 x += item.cellW + item.gapAfter
             }
         }
 
+        var boxes: [String: [CGRect]] = [:]
+        for (sId, lineDict) in lineBuckets {
+            boxes[sId] = lineDict.keys.sorted().compactMap { lineIdx in
+                guard let b = lineDict[lineIdx] else { return nil }
+                return CGRect(x: b.minX, y: b.minY, width: b.maxX - b.minX, height: b.maxY - b.minY)
+            }
+        }
+
         self.laidOutCells = laidOut
-        let totalRows = max(1, lines.count)
+        self.sentenceBoundingBoxes = boxes
+        let totalRows = max(1, brokenLines.count)
         self.layoutHeight = verticalInset * 2 + CGFloat(totalRows - 1) * rowStep + rowHeight
     }
 
@@ -595,39 +724,33 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
         ensureLayout(forWidth: targetWidth)
         guard !laidOutCells.isEmpty else { return }
 
-        // 1. 绘制当前朗读句子高亮背景
-        if highlightActiveSentenceBox, let activeSentenceId {
-            let activeCells = laidOutCells.filter { $0.source.sentence.id == activeSentenceId }
-            if !activeCells.isEmpty {
-                let grouped = Dictionary(grouping: activeCells, by: \.lineIndex)
-                let bgColor = UIColor(theme.highlightBackground)
-                bgColor.setFill()
-                for (_, rowCells) in grouped {
-                    guard let first = rowCells.first, let last = rowCells.last else { continue }
-                    let minX = first.cellRect.minX - 3
-                    let maxX = last.cellRect.maxX + 3
-                    let minY = first.cellRect.minY - 2
-                    let maxY = first.cellRect.maxY + 2
-                    let box = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
-                    UIBezierPath(roundedRect: box, cornerRadius: 7).fill()
-                }
+        if highlightActiveSentenceBox, let activeSentenceId, let boxes = sentenceBoundingBoxes[activeSentenceId] {
+            let bgColor = UIColor(theme.highlightBackground)
+            bgColor.setFill()
+            for box in boxes where box.intersects(rect) {
+                UIBezierPath(roundedRect: box, cornerRadius: 7).fill()
             }
         }
 
         let baseHanziColor = textColorOverride ?? UIColor(theme.textColor)
         let basePinyinColor = textColorOverride?.withAlphaComponent(0.76) ?? UIColor(theme.secondaryTextColor)
         let activeCursorColor = UIColor(BrandPalette.clownfishOrange)
+        let spotFillColor = activeCursorColor.withAlphaComponent(theme == .night ? 0.28 : 0.16)
 
-        let pyPara = NSMutableParagraphStyle()
-        pyPara.alignment = .center
-        pyPara.lineBreakMode = .byClipping
-
-        let hzPara = NSMutableParagraphStyle()
-        hzPara.alignment = .center
-        hzPara.lineBreakMode = .byClipping
+        let baseHanziAttrs: [NSAttributedString.Key: Any] = [
+            .font: hanziFont,
+            .foregroundColor: baseHanziColor,
+            .paragraphStyle: Self.sharedCenterParagraphStyle
+        ]
+        let activeHanziAttrs: [NSAttributedString.Key: Any] = [
+            .font: hanziFont,
+            .foregroundColor: activeCursorColor,
+            .paragraphStyle: Self.sharedCenterParagraphStyle
+        ]
 
         for cell in laidOutCells {
-            if cell.source.isWhitespace { continue }
+            if cell.source.isWhitespace || cell.source.isLineBreak { continue }
+            guard cell.cellRect.insetBy(dx: -4, dy: -4).intersects(rect) else { continue }
 
             let isActiveSentence = cell.source.sentence.id == activeSentenceId
             let isSpokenWord: Bool = {
@@ -637,7 +760,7 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
 
             if isSpokenWord && cell.source.isChinese {
                 let spotRect = cell.cellRect.insetBy(dx: -2, dy: -1.5)
-                activeCursorColor.withAlphaComponent(theme == .night ? 0.28 : 0.16).setFill()
+                spotFillColor.setFill()
                 UIBezierPath(roundedRect: spotRect, cornerRadius: 6).fill()
             }
 
@@ -646,7 +769,7 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
                 let pyAttrs: [NSAttributedString.Key: Any] = [
                     .font: cell.pinyinFont,
                     .foregroundColor: pyColor,
-                    .paragraphStyle: pyPara
+                    .paragraphStyle: Self.sharedCenterParagraphStyle
                 ]
                 let pyH = cell.pinyinFont.lineHeight
                 let pyY = cell.pinyinRect.minY + max(0, (cell.pinyinRect.height - pyH) * 0.5)
@@ -654,18 +777,13 @@ private final class PinyinParagraphUIView: UIView, UIGestureRecognizerDelegate {
                 (cell.source.pinyin as NSString).draw(in: drawPyRect, withAttributes: pyAttrs)
             }
 
-            let hzColor = (isSpokenWord && cell.source.isChinese) ? activeCursorColor : baseHanziColor
-            let hzAttrs: [NSAttributedString.Key: Any] = [
-                .font: hanziFont,
-                .foregroundColor: hzColor,
-                .paragraphStyle: hzPara
-            ]
+            let hzAttrs = (isSpokenWord && cell.source.isChinese) ? activeHanziAttrs : baseHanziAttrs
             (cell.source.origin as NSString).draw(in: cell.hanziRect, withAttributes: hzAttrs)
         }
     }
 
     private func cell(at point: CGPoint) -> LaidOutCell? {
-        for cell in laidOutCells {
+        for cell in laidOutCells where !cell.source.isWhitespace && !cell.source.isLineBreak {
             let hitRect = cell.cellRect.insetBy(dx: -2, dy: -3)
             if hitRect.contains(point) {
                 return cell

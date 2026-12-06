@@ -33,9 +33,9 @@ struct BookSearchView: View {
     private var navigationTitleText: String {
         switch scope {
         case .singleBook:
-            return "搜本书内容"
+            return String(localized: "搜本书内容")
         case .allBooks:
-            return "搜索书库与内容"
+            return String(localized: "搜索书库与内容")
         }
     }
 
@@ -117,7 +117,7 @@ struct BookSearchView: View {
                     .foregroundStyle(.secondary)
 
                 TextField(
-                    isSingleBook ? "搜索本书正文关键词（空格分隔多词）" : "搜索书名、作者或所有书籍正文内容",
+                    isSingleBook ? String(localized: "搜索本书正文关键词（空格分隔多词）") : String(localized: "搜索书名、作者或所有书籍正文内容"),
                     text: $query
                 )
                 .focused($searchFieldFocused)
@@ -157,19 +157,13 @@ struct BookSearchView: View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
         if trimmed.isEmpty {
-            VStack(spacing: 12) {
-                Image(systemName: "text.magnifyingglass")
-                    .font(.system(size: 46))
-                    .foregroundStyle(BrandPalette.clownfishOrange.opacity(0.8))
-                Text(isSingleBook ? "输入关键词快速定位书中语句" : "输入关键词检索全书库正文与书名")
-                    .font(.headline)
-                Text("点击搜索结果可直接定位到对应章节与音频播放位置。")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            EmptyStatePlaceholder(
+                systemImage: "text.magnifyingglass",
+                iconSize: 46,
+                iconColor: BrandPalette.clownfishOrange.opacity(0.8),
+                title: isSingleBook ? String(localized: "输入关键词快速定位书中语句") : String(localized: "输入关键词检索全书库正文与书名"),
+                subtitle: String(localized: "点击搜索结果可直接定位到对应章节与音频播放位置。")
+            )
         } else if isSearching {
             VStack(spacing: 12) {
                 ProgressView()
@@ -186,26 +180,21 @@ struct BookSearchView: View {
                     Section("相关书籍（\(result.matchedBooks.count)）") {
                         ForEach(result.matchedBooks) { book in
                             Button {
-                                onSelectBook(book)
                                 dismiss()
+                                DispatchQueue.main.async {
+                                    onSelectBook(book)
+                                }
                             } label: {
                                 HStack(spacing: 12) {
-                                    if let img = library.coverImage(for: book) {
-                                        Image(uiImage: img)
-                                            .resizable()
-                                            .scaledToFill()
-                                            .frame(width: 36, height: 48)
-                                            .clipShape(RoundedRectangle(cornerRadius: 5))
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 5)
-                                            .fill(BrandPalette.oceanTeal.opacity(0.15))
-                                            .frame(width: 36, height: 48)
-                                            .overlay {
-                                                Image(systemName: "book.closed.fill")
-                                                    .font(.caption)
-                                                    .foregroundStyle(BrandPalette.oceanTeal)
-                                            }
-                                    }
+                                    BookCoverThumbnailView(
+                                        book: book,
+                                        library: library,
+                                        width: 36,
+                                        height: 48,
+                                        cornerRadius: 5,
+                                        placeholderIconSize: 13,
+                                        placeholderOpacity: 0.15
+                                    )
 
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(book.title)
@@ -239,8 +228,10 @@ struct BookSearchView: View {
                                 ForEach(group.items) { hit in
                                     Button {
                                         if let targetBook = targetBooks.first(where: { $0.bookId == hit.bookId }) {
-                                            onSelectHit(targetBook, hit)
                                             dismiss()
+                                            DispatchQueue.main.async {
+                                                onSelectHit(targetBook, hit)
+                                            }
                                         }
                                     } label: {
                                         HStack(alignment: .top, spacing: 10) {
@@ -270,8 +261,8 @@ struct BookSearchView: View {
                         }
                     } header: {
                         Text(result.truncated
-                             ? "正文匹配（已显示前 \(result.hits.count) 处）"
-                             : "正文匹配（共 \(result.hits.count) 处）")
+                             ? String(localized: "正文匹配（已显示前 \(result.hits.count) 处）")
+                             : String(localized: "正文匹配（共 \(result.hits.count) 处）"))
                     }
                 }
             }

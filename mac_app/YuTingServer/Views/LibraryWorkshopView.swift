@@ -1,5 +1,4 @@
 import AppKit
-import AVFoundation
 import SwiftUI
 
 struct LibraryWorkshopView: View {
@@ -13,7 +12,6 @@ struct LibraryWorkshopView: View {
     @State private var showVoiceOverridePanel = false
     @State private var isConsoleExpanded = false
 
-    // 单书合成时的可选覆盖参数（默认继承全局模型配置）
     @State private var voiceMode: SynthesisVoiceMode = .authorPreferred
     @State private var speakerOverride: String = ""
     @State private var isEnteringCustomSpeaker = false
@@ -43,7 +41,7 @@ struct LibraryWorkshopView: View {
 
             Divider()
 
-            taskConsolePane
+            TaskConsolePane(store: store, isExpanded: $isConsoleExpanded)
         }
         .navigationTitle("书库与合成")
         .toolbar {
@@ -57,7 +55,7 @@ struct LibraryWorkshopView: View {
                 .disabled(store.isRunningTask)
 
                 Button {
-                    store.reloadBooks()
+                    store.reloadBooks(forceRescan: true)
                 } label: {
                     Label("刷新书库", systemImage: "arrow.clockwise")
                 }
@@ -158,7 +156,7 @@ struct LibraryWorkshopView: View {
             selectedBookId = book.id
         } label: {
             HStack(spacing: 10) {
-                bookCoverView(book.coverFileURL, width: 34, height: 47)
+                MacBookCoverThumbnail(url: book.coverFileURL, width: 34, height: 47)
 
                 VStack(alignment: .leading, spacing: 3) {
                     Text(book.dto.title)
@@ -244,7 +242,7 @@ struct LibraryWorkshopView: View {
     }
 
     private func bookHeaderView(_ book: LocalBookSummary) -> some View {
-        let voiceKind = book.dto.voiceMode == "voice_clone" ? "声音克隆" : "内置音色"
+        let voiceKind = book.dto.voiceMode == "voice_clone" ? String(localized: "声音克隆") : String(localized: "内置音色")
         let voiceDetails = [voiceKind, book.shortModelName, book.speaker]
             .compactMap { $0 }
             .filter { !$0.isEmpty }
@@ -252,7 +250,7 @@ struct LibraryWorkshopView: View {
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 12) {
-                bookCoverView(book.coverFileURL, width: 48, height: 66)
+                MacBookCoverThumbnail(url: book.coverFileURL, width: 48, height: 66)
                     .shadow(color: .black.opacity(0.12), radius: 3, y: 2)
 
                 VStack(alignment: .leading, spacing: 4) {
@@ -292,7 +290,7 @@ struct LibraryWorkshopView: View {
             HStack(spacing: 8) {
                 if book.hasCompleteIntros {
                     statusChip(
-                        text: "导读已齐全",
+                        text: String(localized: "导读已齐全"),
                         color: .green,
                         systemImage: "checkmark.seal"
                     )
@@ -302,7 +300,7 @@ struct LibraryWorkshopView: View {
                         editingIntroBook = book
                     } label: {
                         statusChip(
-                            text: "补全导读",
+                            text: String(localized: "补全导读"),
                             color: BrandPalette.clownfishOrange,
                             systemImage: "exclamationmark.circle"
                         )
@@ -320,7 +318,7 @@ struct LibraryWorkshopView: View {
                     Text("另存 \(book.dto.voiceVersions.count) 种音色")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .help(book.dto.voiceVersions.map(\.label).joined(separator: "、"))
+                        .help(ListFormatter.localizedString(byJoining: book.dto.voiceVersions.map(\.label)))
                 }
             }
         }
@@ -345,7 +343,7 @@ struct LibraryWorkshopView: View {
                 )
             } label: {
                 Label(
-                    chosenIds.isEmpty ? "合成全书" : "合成所选 \(chosenIds.count) 章",
+                    chosenIds.isEmpty ? String(localized: "合成全书") : String(localized: "合成所选 \(chosenIds.count) 章"),
                     systemImage: "waveform.badge.plus"
                 )
             }
@@ -392,15 +390,14 @@ struct LibraryWorkshopView: View {
             Menu {
                 Button {
                     if let base = URL(string: store.localConnectURL) {
-                        NSWorkspace.shared.open(base.appendingPathComponent("books/\(book.id)/preview.html"))
+                        NSWorkspace.shared.open(base.appendingPathComponent("books/\(book.bookDirURL.lastPathComponent)/preview.html"))
                     }
                 } label: {
                     Label("打开图文预览", systemImage: "book")
                 }
                 .disabled(!store.isServerRunning)
 
-                if let source = book.sourceFile, URL(fileURLWithPath: source).pathExtension.lowercased() == "epub",
-                   FileManager.default.fileExists(atPath: source) {
+                if store.hasAvailableSourceEpub(for: book), let source = book.sourceFile {
                     Button {
                         store.importBook(sourceURL: URL(fileURLWithPath: source), bookId: book.id,
                                          authorGender: book.dto.authorGender, refLang: "",
@@ -435,7 +432,7 @@ struct LibraryWorkshopView: View {
                 Button {
                     store.generateIntro(for: book, force: true)
                 } label: {
-                    Label(book.hasCompleteIntros ? "联网重生成导读" : "联网生成导读", systemImage: "sparkles")
+                    Label(book.hasCompleteIntros ? String(localized: "联网重生成导读") : String(localized: "联网生成导读"), systemImage: "sparkles")
                 }
                 .disabled(!canRunSynthesis)
             } label: {
@@ -508,7 +505,7 @@ struct LibraryWorkshopView: View {
 
             let defaultSpeaker = store.config.defaultSpeaker
             let defaultLabel = PipelineConfig.presetSpeakerLabel(defaultSpeaker) ?? defaultSpeaker
-            Picker(voiceMode == .preset ? "预设音色" : "备用音色", selection: speakerSelection) {
+            Picker(voiceMode == .preset ? String(localized: "预设音色") : String(localized: "备用音色"), selection: speakerSelection) {
                 Text("使用默认音色（\(defaultLabel)）").tag("")
                 PresetSpeakerOptions()
                 Text("手动输入音色名称…").tag(Self.manualSpeakerOption)
@@ -532,8 +529,17 @@ struct LibraryWorkshopView: View {
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("参考音频文件路径")
 
-                    Button("选择…", action: pickRefAudio)
-                        .fixedSize()
+                    Button("选择…") {
+                        if let url = FilePanelHelper.pick(
+                            title: String(localized: "选择作者原声参考音频"),
+                            chooseDirectories: false,
+                            chooseFiles: true,
+                            allowedTypes: [.wav, .audio]
+                        ) {
+                            refAudioOverride = url.path
+                        }
+                    }
+                    .fixedSize()
 
                     if !refAudioOverride.isEmpty {
                         Button("清除") {
@@ -565,9 +571,9 @@ struct LibraryWorkshopView: View {
         let speaker = effectiveSpeaker ?? store.config.defaultSpeaker
         let speakerText = PipelineConfig.presetSpeakerLabel(speaker) ?? speaker
         if voiceMode == .preset {
-            return "直接用预设音色 · \(speakerText)"
+            return String(localized: "直接用预设音色 · \(speakerText)")
         }
-        return "\(store.config.ttsEngine.label) · 作者原声优先 · 备用音色 \(speakerText)"
+        return String(localized: "\(store.config.ttsEngine.label) · 作者原声优先 · 备用音色 \(speakerText)")
     }
 
     private func publicAuthorRecordingRow(_ book: LocalBookSummary) -> some View {
@@ -578,7 +584,7 @@ struct LibraryWorkshopView: View {
                 .frame(width: 56, alignment: .leading)
 
             if let recording = book.publicAuthorRecording {
-                let track = LibraryAudioPlayer.Track(title: "\(book.dto.author)的公开原声", audioURL: recording.audioURL)
+                let track = LibraryAudioPlayer.Track(title: String(localized: "\(book.dto.author)的公开原声"), audioURL: recording.audioURL)
                 let isCurrent = audioPlayer.playback?.track.id == track.id
                 let isPlaying = isCurrent && audioPlayer.playback?.isPlaying == true
 
@@ -586,7 +592,7 @@ struct LibraryWorkshopView: View {
                     audioPlayer.toggle(track)
                 } label: {
                     Label(
-                        isPlaying ? "暂停" : (isCurrent ? "继续试听" : "试听"),
+                        isPlaying ? String(localized: "暂停") : (isCurrent ? String(localized: "继续试听") : String(localized: "试听")),
                         systemImage: isPlaying ? "pause.fill" : "play.fill"
                     )
                 }
@@ -601,7 +607,7 @@ struct LibraryWorkshopView: View {
                 }
             } else {
                 let searching = store.taskProgress?.taskKind == .findAuthorVoice && store.taskProgress?.bookId == book.id
-                Button(searching ? "正在查找…" : "查找公开原声") {
+                Button(searching ? String(localized: "正在查找…") : String(localized: "查找公开原声")) {
                     store.findPublicAuthorVoice(for: book)
                 }
                 .buttonStyle(.bordered)
@@ -685,7 +691,7 @@ struct LibraryWorkshopView: View {
                         .fixedSize()
 
                     Label {
-                        Text(ch.ready ? Formatters.chapterDuration(ms: ch.durationMs) : "未合成")
+                        Text(ch.ready ? Formatters.chapterDuration(ms: ch.durationMs) : String(localized: "未合成"))
                     } icon: {
                         Image(systemName: ch.ready ? "checkmark.circle.fill" : "circle.dashed")
                             .foregroundStyle(ch.ready ? Color.green : .secondary)
@@ -730,26 +736,28 @@ struct LibraryWorkshopView: View {
             let track = LibraryAudioPlayer.Track(title: chapter.title, audioURL: audioURL)
             let isCurrent = audioPlayer.playback?.track.id == track.id
             let isPlaying = isCurrent && audioPlayer.playback?.isPlaying == true
-            let action = isPlaying ? "暂停" : (isCurrent ? "继续播放" : "播放")
+            let action = isPlaying ? String(localized: "暂停") : (isCurrent ? String(localized: "继续播放") : String(localized: "播放"))
 
-            Button {
+            playbackIconButton(
+                icon: isPlaying ? "pause.circle.fill" : "play.circle.fill",
+                highlighted: isCurrent,
+                help: action,
+                accessibility: "\(action)\(chapter.title)"
+            ) {
                 audioPlayer.toggle(track)
-            } label: {
-                Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                    .font(.system(size: 16))
-                    .foregroundStyle(isCurrent ? BrandPalette.clownfishOrange : Color.accentColor)
-                    .frame(width: 26, height: 22)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help(action)
-            .accessibilityLabel("\(action)\(chapter.title)")
         } else {
             let isCurrent = audioPlayer.isPlayingLiveChapter(book.id, chapter.id)
             let isPlaying = isCurrent && audioPlayer.playback?.isPlaying == true
             let isWaiting = isCurrent && audioPlayer.waitingForAudio
-            let action = isPlaying ? "暂停" : (isCurrent ? "继续播放" : "边合成边听")
-            Button {
+            let action = isPlaying ? String(localized: "暂停") : (isCurrent ? String(localized: "继续播放") : String(localized: "边合成边听"))
+
+            playbackIconButton(
+                icon: isWaiting ? "clock" : (isPlaying ? "pause.circle.fill" : "play.circle"),
+                highlighted: isCurrent,
+                help: isWaiting ? String(localized: "正在准备下一句。点击暂停等待") : action,
+                accessibility: "\(action)\(chapter.title)"
+            ) {
                 if isCurrent {
                     audioPlayer.toggleLivePlayback()
                 } else if let session = activeSession ?? store.synthesizeBook(
@@ -761,149 +769,28 @@ struct LibraryWorkshopView: View {
                 ) {
                     audioPlayer.startLivePlayback(session: session, book: book, chapter: chapter)
                 }
-            } label: {
-                Image(systemName: isWaiting ? "clock" : (isPlaying ? "pause.circle.fill" : "play.circle"))
-                    .font(.system(size: 16))
-                    .foregroundStyle(isCurrent ? BrandPalette.clownfishOrange : Color.accentColor)
-                    .frame(width: 26, height: 22)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
             .disabled(!isCurrent && activeSession == nil && (store.isRunningTask || !store.environmentStatus.canRunPipeline))
-            .help(isWaiting ? "正在准备下一句。点击暂停等待" : action)
-            .accessibilityLabel("\(action)\(chapter.title)")
         }
     }
 
-    // MARK: - 底部可折叠控制台
-
-    private var taskConsolePane: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        isConsoleExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: isConsoleExpanded ? "chevron.down" : "chevron.right")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 10)
-
-                        if let prog = store.taskProgress {
-                            let book = store.books.first { $0.id == prog.bookId }
-                            let taskTitle = "\(prog.taskKind.rawValue) · \(book?.dto.title ?? prog.bookId)"
-                            let chapter = book?.dto.chapters.first { $0.id == prog.chapterId }
-                            let details = [chapter?.title, prog.previewText]
-                                .compactMap { $0 }
-                                .filter { !$0.isEmpty }
-                                .joined(separator: " · ")
-
-                            ProgressView()
-                                .controlSize(.small)
-                            Text(taskTitle)
-                                .font(.caption.weight(.semibold))
-                                .lineLimit(1)
-                                .help(taskTitle)
-                                .layoutPriority(1)
-
-                            if prog.total > 0 {
-                                ProgressView(value: prog.fraction)
-                                    .frame(width: 84)
-                                    .tint(BrandPalette.clownfishOrange)
-                                    .accessibilityLabel("任务进度")
-                                Text("\(prog.current)/\(prog.total)")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            }
-
-                            Text(details)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .help(details)
-                        } else {
-                            Image(systemName: "terminal")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(store.lastTaskSummary ?? "任务日志")
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityHint(isConsoleExpanded ? "收起任务日志" : "展开任务日志")
-
-                if store.taskProgress != nil {
-                    Button("停止任务") {
-                        store.cancelCurrentTask()
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.red)
-                    .controlSize(.small)
-                    .fixedSize()
-                } else {
-                    if !store.taskLogs.isEmpty {
-                        Button("复制日志") {
-                            store.copyToPasteboard(store.taskLogs.joined(separator: "\n"))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize()
-
-                        Button("清空") {
-                            store.clearTaskLogs()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .fixedSize()
-                    }
-                }
-            }
-            .padding(.horizontal, 14)
-            .frame(height: 36)
-
-            if isConsoleExpanded {
-                Divider()
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(store.taskLogs.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
-                                    .font(.system(size: 11.5, design: .monospaced))
-                                    .foregroundStyle(lineColor(line))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(idx)
-                            }
-                        }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                    }
-                    .frame(height: 145)
-                    .defaultScrollAnchor(.bottom)
-                    .onChange(of: store.taskLogs.count) { _, newCount in
-                        if newCount > 0 {
-                            proxy.scrollTo(newCount - 1, anchor: .bottom)
-                        }
-                    }
-                }
-            }
+    private func playbackIconButton(
+        icon: String,
+        highlighted: Bool,
+        help: String,
+        accessibility: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 16))
+                .foregroundStyle(highlighted ? BrandPalette.clownfishOrange : Color.accentColor)
+                .frame(width: 26, height: 22)
+                .contentShape(Rectangle())
         }
-        .background(Color(nsColor: .textBackgroundColor))
-    }
-
-    private func lineColor(_ line: String) -> Color {
-        if line.hasPrefix("✕") || line.contains("[错误]") { return .red }
-        if line.hasPrefix("✓") || line.hasPrefix("=== 完成") { return .green }
-        if line.hasPrefix("▶") || line.hasPrefix("===") || line.hasPrefix("■") { return BrandPalette.clownfishOrange }
-        return .primary
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(accessibility)
     }
 
     private func statusChip(text: String, color: Color, systemImage: String) -> some View {
@@ -920,237 +807,5 @@ struct LibraryWorkshopView: View {
         .padding(.vertical, 3)
         .background(color.opacity(0.14))
         .clipShape(RoundedRectangle(cornerRadius: 5))
-    }
-
-    @ViewBuilder
-    private func bookCoverView(_ url: URL?, width: CGFloat, height: CGFloat) -> some View {
-        if let url, let img = NSImage(contentsOf: url) {
-            Image(nsImage: img)
-                .resizable()
-                .scaledToFill()
-                .frame(width: width, height: height)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-        } else {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(BrandPalette.oceanTeal.opacity(0.15))
-                Image(systemName: "book.closed")
-                    .foregroundStyle(BrandPalette.oceanTeal)
-            }
-            .frame(width: width, height: height)
-        }
-    }
-
-    private func pickRefAudio() {
-        let panel = NSOpenPanel()
-        panel.title = "选择作者原声参考音频"
-        panel.allowedContentTypes = [.wav, .audio]
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url {
-            refAudioOverride = url.path
-        }
-    }
-}
-
-@MainActor
-private final class LibraryAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
-    private struct Clip: Decodable {
-        let file: String
-        let beforeMs: Int
-        let afterMs: Int
-    }
-
-    private struct LivePlayback {
-        let session: LiveSynthesisSession
-        let chapterId: String
-        let cacheDirectory: URL
-        var clips: [Clip]?
-        var nextIndex = 0
-        var previousPauseMs = 0
-    }
-
-    struct Track: Identifiable {
-        var id: URL { audioURL }
-        let title: String
-        let audioURL: URL
-    }
-
-    struct Playback {
-        let track: Track
-        var isPlaying: Bool
-    }
-
-    @Published private(set) var playback: Playback?
-    @Published private(set) var waitingForAudio = false
-    @Published var failedTrack: Track?
-    private var player: AVAudioPlayer?
-    private var live: LivePlayback?
-    private var waitTask: Task<Void, Never>?
-
-    var isLivePlayback: Bool { live != nil }
-
-    func isPlayingLiveChapter(_ bookId: String, _ chapterId: String) -> Bool {
-        live?.session.bookId == bookId && live?.chapterId == chapterId
-    }
-
-    func startLivePlayback(session: LiveSynthesisSession, book: LocalBookSummary, chapter: RemoteChapterDTO) {
-        guard URL(fileURLWithPath: chapter.id).lastPathComponent == chapter.id,
-              chapter.id != ".", chapter.id != ".." else { return }
-        stop()
-        let index = session.directory.appendingPathComponent(chapter.id).appendingPathExtension("json")
-        let cache = book.bookDirURL.appendingPathComponent(".cache_wav", isDirectory: true)
-            .appendingPathComponent(chapter.id, isDirectory: true)
-        live = LivePlayback(session: session, chapterId: chapter.id, cacheDirectory: cache)
-        playback = Playback(track: Track(title: chapter.title, audioURL: index), isPlaying: true)
-        continueLivePlayback()
-    }
-
-    func toggleLivePlayback() {
-        guard let track = playback?.track else { return }
-        if playback?.isPlaying == true {
-            player?.pause()
-            playback?.isPlaying = false
-            waitTask?.cancel()
-            waitingForAudio = false
-        } else {
-            playback?.isPlaying = true
-            if let player {
-                if !player.play() { fail(track) }
-            } else {
-                continueLivePlayback()
-            }
-        }
-    }
-
-    func toggle(_ track: Track) {
-        if playback?.track.id == track.id, let player {
-            if player.isPlaying {
-                player.pause()
-                playback?.isPlaying = false
-            } else if player.play() {
-                playback?.isPlaying = true
-            } else {
-                fail(track)
-            }
-            return
-        }
-
-        stop()
-        do {
-            let player = try AVAudioPlayer(contentsOf: track.audioURL)
-            player.delegate = self
-            guard player.play() else {
-                fail(track)
-                return
-            }
-            self.player = player
-            playback = Playback(track: track, isPlaying: true)
-        } catch {
-            fail(track)
-        }
-    }
-
-    func stop() {
-        waitTask?.cancel()
-        waitTask = nil
-        player?.stop()
-        player = nil
-        live = nil
-        waitingForAudio = false
-        playback = nil
-    }
-
-    private func continueLivePlayback() {
-        waitTask?.cancel()
-        waitTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self, let track = playback?.track,
-                      playback?.isPlaying == true, let current = live else { return }
-
-                if current.clips == nil,
-                   let data = try? Data(contentsOf: track.audioURL) {
-                    guard let clips = try? JSONDecoder().decode([Clip].self, from: data) else {
-                        fail(track)
-                        return
-                    }
-                    live?.clips = clips
-                }
-
-                if let clips = live?.clips {
-                    guard current.nextIndex < clips.count else {
-                        stop()
-                        return
-                    }
-                    let clip = clips[current.nextIndex]
-                    guard URL(fileURLWithPath: clip.file).lastPathComponent == clip.file,
-                          clip.file.hasSuffix(".wav") else {
-                        fail(track)
-                        return
-                    }
-                    let url = current.cacheDirectory.appendingPathComponent(clip.file)
-                    if FileManager.default.fileExists(atPath: url.path) {
-                        waitingForAudio = false
-                        let pauseMs = max(0, current.previousPauseMs) + max(0, clip.beforeMs)
-                        if pauseMs > 0 {
-                            try? await Task.sleep(for: .milliseconds(pauseMs))
-                        }
-                        guard !Task.isCancelled, playback?.track.id == track.id,
-                              playback?.isPlaying == true else { return }
-                        do {
-                            let next = try AVAudioPlayer(contentsOf: url)
-                            next.delegate = self
-                            guard next.play() else {
-                                fail(track)
-                                return
-                            }
-                            player = next
-                            live?.nextIndex += 1
-                            live?.previousPauseMs = clip.afterMs
-                        } catch {
-                            fail(track)
-                        }
-                        return
-                    }
-                }
-
-                guard !current.session.finished else {
-                    stop()
-                    return
-                }
-                waitingForAudio = true
-                try? await Task.sleep(for: .milliseconds(180))
-            }
-        }
-    }
-
-    private func fail(_ track: Track) {
-        stop()
-        failedTrack = track
-    }
-
-    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        finish(player, successfully: flag)
-    }
-
-    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: Error?) {
-        finish(player, successfully: false)
-    }
-
-    private nonisolated func finish(_ player: AVAudioPlayer, successfully: Bool) {
-        Task { @MainActor [weak self, weak player] in
-            guard let self, let player, self.player === player, let track = playback?.track else { return }
-
-            if successfully {
-                if isLivePlayback {
-                    self.player = nil
-                    if playback?.isPlaying == true { continueLivePlayback() }
-                } else {
-                    stop()
-                }
-            } else {
-                fail(track)
-            }
-        }
     }
 }

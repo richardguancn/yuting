@@ -19,9 +19,9 @@ enum SleepTimerOption: Equatable, Identifiable {
 
     var title: String {
         switch self {
-        case .off: return "不开启"
-        case .minutes(let m): return "\(m) 分钟后"
-        case .endOfChapter: return "播完本章"
+        case .off: return String(localized: "不开启")
+        case .minutes(let m): return String(localized: "\(m) 分钟后")
+        case .endOfChapter: return String(localized: "播完本章")
         }
     }
 }
@@ -52,6 +52,12 @@ final class PlaybackProgressModel: ObservableObject {
     }
 }
 
+/// 独立睡眠倒计时模型：防止开启定时后每秒 1 次全 App 视图重绘。
+@MainActor
+final class SleepTimerModel: ObservableObject {
+    @Published var remainingSeconds: Int?
+}
+
 @MainActor
 final class AudioPlayerManager: ObservableObject {
     @Published private(set) var currentBook: BookManifest?
@@ -78,14 +84,15 @@ final class AudioPlayerManager: ObservableObject {
     @Published var sleepTimer: SleepTimerOption = .off {
         didSet { configureSleepTimer() }
     }
-    @Published private(set) var sleepRemainingSeconds: Int?
     @Published var recentlyFinishedBook: BookManifest?
 
-    /// 独立进度模型，防止高频时间更新触发书架和阅读正文整树重绘。
+    /// 独立进度与定时模型，防止高频时间更新触发书架、阅读正文和设置面板整树重绘。
     let progress = PlaybackProgressModel()
+    let sleepTimerModel = SleepTimerModel()
 
     var currentMs: Int { progress.currentMs }
     var durationMs: Int { progress.durationMs }
+    var sleepRemainingSeconds: Int? { sleepTimerModel.remainingSeconds }
 
     private var player: AVPlayer?
     private nonisolated(unsafe) var timeObserverToken: Any?
@@ -97,8 +104,7 @@ final class AudioPlayerManager: ObservableObject {
     private var lastListeningWallTime: Date?
     private var accumulatedWallSeconds: Double = 0
     private var chapterMarkedCompleted = false
-    private var isAudioSessionConfigured = false
-    private let audioSessionQueue = DispatchQueue(label: "com.gdy.yuting.audioSession", qos: .userInitiated)
+    private var activeSentenceIndex: Int?
     private var isSeeking = false
     private var seekGeneration: Int = 0
     private var loadGeneration: Int = 0
@@ -109,7 +115,7 @@ final class AudioPlayerManager: ObservableObject {
     private var artworkCache: MPMediaItemArtwork?
 
     init() {
-        setupAudioSession()
+        AudioSessionCoordinator.shared.ensureMode(.playback)
         setupRemoteCommands()
         observeSystemEvents()
     }
@@ -125,27 +131,6 @@ final class AudioPlayerManager: ObservableObject {
         self.settings = settings
         self.stats = stats
         self.playbackRate = settings.isChildModeEnabled ? settings.childPlaybackRate : settings.playbackRate
-    }
-
-    private func setupAudioSession(force: Bool = false, completion: (@MainActor () -> Void)? = nil) {
-        if !force && isAudioSessionConfigured {
-            completion?()
-            return
-        }
-        audioSessionQueue.async { [weak self] in
-            do {
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, mode: .spokenAudio, options: [])
-                try session.setActive(true)
-            } catch {
-                // 模拟器或无音频硬件环境容错
-            }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isAudioSessionConfigured = true
-                completion?()
-            }
-        }
     }
 
     private func observeSystemEvents() {
@@ -169,7 +154,7 @@ final class AudioPlayerManager: ObservableObject {
                 if type == .began {
                     self?.pause()
                 } else if type == .ended && shouldResume {
-                    self?.setupAudioSession(force: true) { [weak self] in
+                    AudioSessionCoordinator.shared.ensureMode(.playback, force: true) { [weak self] in
                         self?.play()
                     }
                 }
@@ -272,7 +257,7 @@ final class AudioPlayerManager: ObservableObject {
         let matchingSentence = updatedAlignment?.flattenedSentences().first { $0.id == sentence?.id }
         let relativePosition = durationMs == 0 ? 0 : Double(currentMs) / Double(durationMs)
         let startMs = matchingSentence?.startMs ?? Int(relativePosition * Double(chapter.durationMs))
-        loadChapter(book: book, chapter: chapter, startMs: startMs, autoPlay: isPlaying)
+        loadChapter(book: book, chapter: chapter, startMs: startMs, autoPlay: isPlaying, preloadedAlignment: updatedAlignment)
     }
 
     func openBook(_ book: BookManifest, autoPlay: Bool = false) {
@@ -310,10 +295,10 @@ final class AudioPlayerManager: ObservableObject {
         _ book: BookManifest, chapterId: String, startMs: Int, sentenceId: String? = nil, autoPlay: Bool = false
     ) {
         if let targetChapter = chapters(for: book).first(where: { $0.id == chapterId }) {
+            let preloaded = sentenceId != nil ? library?.loadAlignment(bookId: book.bookId, chapter: targetChapter) : nil
             let position: Int
             if let sentenceId,
-               let matching = library?.loadAlignment(bookId: book.bookId, chapter: targetChapter)?
-                   .flattenedSentences().first(where: { $0.id == sentenceId }) {
+               let matching = preloaded?.flattenedSentences().first(where: { $0.id == sentenceId }) {
                 position = matching.startMs
             } else {
                 position = startMs
@@ -321,7 +306,14 @@ final class AudioPlayerManager: ObservableObject {
             if currentBook?.bookId == book.bookId, currentChapter == targetChapter, player != nil {
                 seek(toMs: position, autoPlay: autoPlay)
             } else {
-                loadChapter(book: book, chapter: targetChapter, startMs: position, autoPlay: autoPlay)
+                loadChapter(
+                    book: book,
+                    chapter: targetChapter,
+                    startMs: position,
+                    autoPlay: autoPlay,
+                    preloadedAlignment: preloaded,
+                    preferredSentenceId: sentenceId
+                )
             }
         } else {
             openBook(book, autoPlay: autoPlay)
@@ -342,15 +334,26 @@ final class AudioPlayerManager: ObservableObject {
         let audioNeedsReload = (player == nil && isDownloaded) || latestChapter != ch
 
         if alignmentChanged || audioNeedsReload {
-            let resumeMs = currentMs
-            let shouldPlay = isPlaying
-            loadChapter(book: updatedBook, chapter: latestChapter, startMs: resumeMs, autoPlay: shouldPlay)
+            loadChapter(
+                book: updatedBook,
+                chapter: latestChapter,
+                startMs: currentMs,
+                autoPlay: isPlaying,
+                preloadedAlignment: latestAlignment
+            )
         } else {
             currentChapter = latestChapter
         }
     }
 
-    func loadChapter(book: BookManifest, chapter: ChapterMeta, startMs: Int = 0, autoPlay: Bool = true) {
+    func loadChapter(
+        book: BookManifest,
+        chapter: ChapterMeta,
+        startMs: Int = 0,
+        autoPlay: Bool = true,
+        preloadedAlignment: ChapterAlignment? = nil,
+        preferredSentenceId: String? = nil
+    ) {
         guard let library else { return }
         let chapter = chapters(for: book).first(where: { $0.id == chapter.id }) ?? chapter
         teardownPlayer()
@@ -369,14 +372,21 @@ final class AudioPlayerManager: ObservableObject {
         currentBook = book
         currentChapter = chapter
         chapterMarkedCompleted = false
-        alignment = library.loadAlignment(bookId: book.bookId, chapter: chapter)
-        flattenedSentences = alignment?.flattenedSentences() ?? []
-        let initialDurationMs = chapter.durationMs > 0 ? max(chapter.durationMs, alignment?.durationMs ?? 0) : 0
+        let resolvedAlignment = preloadedAlignment ?? library.loadAlignment(bookId: book.bookId, chapter: chapter)
+        alignment = resolvedAlignment
+        flattenedSentences = resolvedAlignment?.flattenedSentences() ?? []
+        activeSentenceIndex = nil
+        let initialDurationMs = chapter.durationMs > 0 ? max(chapter.durationMs, resolvedAlignment?.durationMs ?? 0) : 0
 
         let audioURL = library.audioURL(bookId: book.bookId, chapter: chapter)
         guard chapter.durationMs > 0, FileManager.default.fileExists(atPath: audioURL.path) else {
             progress.reset(currentMs: 0, durationMs: initialDurationMs)
-            updateActiveSentence(to: flattenedSentences.first)
+            if let preferredSentenceId,
+               let idx = flattenedSentences.firstIndex(where: { $0.id == preferredSentenceId }) {
+                updateActiveSentence(index: idx)
+            } else {
+                updateActiveSentence(index: flattenedSentences.isEmpty ? nil : 0)
+            }
             return
         }
 
@@ -393,7 +403,6 @@ final class AudioPlayerManager: ObservableObject {
         }
         self.player = newPlayer
 
-        // 异步读取精确媒体时长并校准
         Task { @MainActor [weak self] in
             guard let self, self.loadGeneration == activeLoadGen else { return }
             if let cmDur = try? await asset.load(.duration),
@@ -407,7 +416,6 @@ final class AudioPlayerManager: ObservableObject {
             }
         }
 
-        // 10Hz 周期监听器：在主队列回调中同步更新，无 Task 排队积压
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
         timeObserverToken = newPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] cmTime in
             let ms = max(0, Int((cmTime.seconds.isFinite ? cmTime.seconds : 0) * 1000.0))
@@ -439,7 +447,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         if player != nil {
             flushListeningStats(forceFlush: true)
-            persistProgress(force: true, notifyUI: true)
+            persistProgress(notifyUI: true)
         }
         player?.pause()
         player = nil
@@ -450,7 +458,7 @@ final class AudioPlayerManager: ObservableObject {
 
     func play() {
         guard let player else { return }
-        setupAudioSession()
+        AudioSessionCoordinator.shared.ensureMode(.playback)
         if #available(iOS 16.0, *) {
             player.defaultRate = playbackRate
         }
@@ -469,7 +477,7 @@ final class AudioPlayerManager: ObservableObject {
         player?.pause()
         isPlaying = false
         lastListeningWallTime = nil
-        persistProgress(force: true, notifyUI: true)
+        persistProgress(notifyUI: true)
         updateNowPlayingInfo()
     }
 
@@ -484,8 +492,8 @@ final class AudioPlayerManager: ObservableObject {
         isSeeking = true
 
         progress.update(currentMs: clamped, force: true)
-        let targetHit = ChapterAlignment.findActiveSentence(in: flattenedSentences, atMs: clamped)
-        updateActiveSentence(to: targetHit)
+        let targetIdx = YuTingTimeline.findActiveSentenceIndex(in: flattenedSentences, atMs: clamped)
+        updateActiveSentence(index: targetIdx)
 
         let targetTime = CMTime(seconds: Double(clamped) / 1000.0, preferredTimescale: 600)
         guard let player else {
@@ -507,7 +515,7 @@ final class AudioPlayerManager: ObservableObject {
                 }
             }
         }
-        persistProgress(force: true, notifyUI: true)
+        persistProgress(notifyUI: true)
     }
 
     func seekToSentence(_ sentence: SentenceItem, autoPlay: Bool = true) {
@@ -515,11 +523,10 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func replayCurrentSentence() {
-        let target = activeSentenceId.flatMap { id in
-            flattenedSentences.first(where: { $0.id == id })
-        } ?? flattenedSentences.first
-        if let target {
-            seekToSentence(target, autoPlay: true)
+        if let idx = activeSentenceIndex, flattenedSentences.indices.contains(idx) {
+            seekToSentence(flattenedSentences[idx], autoPlay: true)
+        } else if let first = flattenedSentences.first {
+            seekToSentence(first, autoPlay: true)
         }
     }
 
@@ -528,9 +535,7 @@ final class AudioPlayerManager: ObservableObject {
             _ = playPreviousChapter()
             return
         }
-        let currentIdx = activeSentenceId.flatMap { id in
-            flattenedSentences.firstIndex(where: { $0.id == id })
-        } ?? 0
+        let currentIdx = activeSentenceIndex ?? 0
         if currentIdx > 0 {
             seekToSentence(flattenedSentences[currentIdx - 1], autoPlay: true)
         } else {
@@ -543,9 +548,7 @@ final class AudioPlayerManager: ObservableObject {
             _ = playNextChapter()
             return
         }
-        let currentIdx = activeSentenceId.flatMap { id in
-            flattenedSentences.firstIndex(where: { $0.id == id })
-        } ?? -1
+        let currentIdx = activeSentenceIndex ?? -1
         if currentIdx + 1 < flattenedSentences.count {
             seekToSentence(flattenedSentences[currentIdx + 1], autoPlay: true)
         } else {
@@ -558,15 +561,12 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func flushProgressToUI() {
-        persistProgress(force: true, notifyUI: true)
+        persistProgress(notifyUI: true)
     }
 
     func playNextChapter() -> Bool {
-        guard let book = currentBook, let ch = currentChapter, let library else { return false }
-        let chapters = chapters(for: book)
-        guard let idx = chapters.firstIndex(where: { $0.id == ch.id }) else { return false }
-        let nextCandidates = chapters[(idx + 1)...]
-        if let next = nextCandidates.first(where: { library.isChapterDownloaded(bookId: book.bookId, chapter: $0) }) {
+        guard let next = nextDownloadedChapter() else { return false }
+        if let book = currentBook {
             loadChapter(book: book, chapter: next, startMs: 0, autoPlay: true)
             return true
         }
@@ -583,6 +583,13 @@ final class AudioPlayerManager: ObservableObject {
             return true
         }
         return false
+    }
+
+    private func nextDownloadedChapter() -> ChapterMeta? {
+        guard let book = currentBook, let ch = currentChapter, let library else { return nil }
+        let chapters = chapters(for: book)
+        guard let idx = chapters.firstIndex(where: { $0.id == ch.id }) else { return nil }
+        return chapters[(idx + 1)...].first { library.isChapterDownloaded(bookId: book.bookId, chapter: $0) }
     }
 
     private func handleTimeTick(ms: Int) {
@@ -608,15 +615,17 @@ final class AudioPlayerManager: ObservableObject {
             markCurrentChapterCompleted(forceAsBookLast: false)
         }
 
-        let hit = ChapterAlignment.findActiveSentence(in: flattenedSentences, atMs: clampedMs)
-        updateActiveSentence(to: hit)
+        let hitIdx = YuTingTimeline.findActiveSentenceIndex(in: flattenedSentences, atMs: clampedMs)
+        updateActiveSentence(index: hitIdx)
         if now.timeIntervalSince(lastProgressSaveTime) >= 3.0 {
-            persistProgress(force: false, notifyUI: false)
+            persistProgress(notifyUI: false)
             updateNowPlayingInfo()
         }
     }
 
-    private func updateActiveSentence(to sentence: SentenceItem?) {
+    private func updateActiveSentence(index: Int?) {
+        activeSentenceIndex = index
+        let sentence = index.flatMap { flattenedSentences.indices.contains($0) ? flattenedSentences[$0] : nil }
         let newId = sentence?.id
         let newText = sentence?.displayText
         guard newId != activeSentenceId || newText != activeSentenceText else { return }
@@ -633,8 +642,8 @@ final class AudioPlayerManager: ObservableObject {
 
     private func handleChapterFinished() {
         flushListeningStats(forceFlush: true)
-        persistProgress(force: true, notifyUI: true)
-        let hasNext = hasNextDownloadedChapter()
+        persistProgress(notifyUI: true)
+        let hasNext = nextDownloadedChapter() != nil
         markCurrentChapterCompleted(forceAsBookLast: !hasNext)
 
         if sleepTimer == .endOfChapter {
@@ -647,22 +656,16 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    private func hasNextDownloadedChapter() -> Bool {
-        guard let book = currentBook, let ch = currentChapter, let library else { return false }
-        let chapters = chapters(for: book)
-        guard let idx = chapters.firstIndex(where: { $0.id == ch.id }) else { return false }
-        return chapters[(idx + 1)...].contains { library.isChapterDownloaded(bookId: book.bookId, chapter: $0) }
-    }
-
     private func markCurrentChapterCompleted(forceAsBookLast: Bool) {
         guard let book = currentBook, let ch = currentChapter, let library else { return }
         chapterMarkedCompleted = true
+        let activeChapters = chapters(for: book)
         let downloadedIds = Set(
-            book.chapters
+            activeChapters
                 .filter { library.isChapterDownloaded(bookId: book.bookId, chapter: $0) }
                 .map(\.id)
         )
-        let isBookLast = forceAsBookLast || (book.chapters.last?.id == ch.id)
+        let isBookLast = forceAsBookLast || (activeChapters.last?.id == ch.id)
         let newlyFinished = stats?.markChapterCompleted(
             book: book,
             chapterId: ch.id,
@@ -693,7 +696,7 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    private func persistProgress(force: Bool, notifyUI: Bool) {
+    private func persistProgress(notifyUI: Bool) {
         guard let book = currentBook, let ch = currentChapter else { return }
         lastProgressSaveTime = Date()
         settings?.saveProgress(
@@ -707,19 +710,19 @@ final class AudioPlayerManager: ObservableObject {
     private func configureSleepTimer() {
         sleepCountdownTimer?.invalidate()
         sleepCountdownTimer = nil
-        sleepRemainingSeconds = nil
+        sleepTimerModel.remainingSeconds = nil
 
         if case .minutes(let mins) = sleepTimer {
-            sleepRemainingSeconds = mins * 60
+            sleepTimerModel.remainingSeconds = mins * 60
             sleepCountdownTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self, let rem = self.sleepRemainingSeconds else { return }
+                    guard let self, let rem = self.sleepTimerModel.remainingSeconds else { return }
                     if rem <= 1 {
-                        self.sleepRemainingSeconds = nil
+                        self.sleepTimerModel.remainingSeconds = nil
                         self.sleepTimer = .off
                         self.pause()
                     } else {
-                        self.sleepRemainingSeconds = rem - 1
+                        self.sleepTimerModel.remainingSeconds = rem - 1
                     }
                 }
             }

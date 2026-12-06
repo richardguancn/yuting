@@ -11,7 +11,7 @@ struct P2PTransferView: View {
     @State private var selectedBookId: String?
     @State private var selectedChapterIds: Set<String> = []
     @State private var isExportingPackage = false
-    @State private var exportProgress: Double = 0
+    @StateObject private var exportState = P2PExportProgressModel()
     @State private var exportedFileURL: URL?
     @State private var showExportShareSheet = false
     @State private var localError: String?
@@ -90,7 +90,7 @@ struct P2PTransferView: View {
             }
             .alert("收到 P2P 传书请求", isPresented: Binding(
                 get: { p2p.incomingOffer != nil },
-                set: { if !$0 { p2p.respondToOffer(accept: false) } }
+                set: { _ in }
             )) {
                 Button("拒绝", role: .cancel) {
                     p2p.respondToOffer(accept: false)
@@ -131,38 +131,11 @@ struct P2PTransferView: View {
         }
 
         if let transfer = p2p.activeTransfer {
-            Section(transfer.direction == .sending ? "正在发送" : "正在接收") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text(transfer.bookTitle)
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Text("\(Int(round(transfer.fraction * 100)))%")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(BrandPalette.clownfishOrange)
-                    }
-
-                    ProgressView(value: transfer.fraction)
-                        .tint(BrandPalette.clownfishOrange)
-
-                    HStack {
-                        Text("\(transfer.completedFiles)/\(transfer.totalFiles) 文件 · \(transfer.currentFileName)")
-                            .lineLimit(1)
-                        Spacer()
-                        if transfer.speedBytesPerSec > 0 {
-                            Text(String(format: "%.1f MB/s", transfer.speedBytesPerSec / (1024 * 1024)))
-                        }
-                    }
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-
-                    Button("取消传输", role: .destructive) {
-                        p2p.cancelActiveTransfer()
-                    }
-                    .font(.caption.weight(.semibold))
-                }
-                .padding(.vertical, 4)
-            }
+            P2PActiveTransferSection(
+                transfer: transfer,
+                progress: p2p.transferProgress,
+                onCancel: { p2p.cancelActiveTransfer() }
+            )
         }
 
         Section("附近「鱼听」设备") {
@@ -233,13 +206,7 @@ struct P2PTransferView: View {
                     .foregroundStyle(.secondary)
 
                 if isExportingPackage {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ProgressView(value: exportProgress)
-                            .tint(BrandPalette.clownfishOrange)
-                        Text("正在打包离线书籍... \(Int(round(exportProgress * 100)))%")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
+                    P2PExportProgressRow(state: exportState)
                 }
 
                 Button {
@@ -282,7 +249,7 @@ struct P2PTransferView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button(selectedChapterIds.count == downloadedChapters.count ? "全不选" : "全选") {
+                        Button(selectedChapterIds.count == downloadedChapters.count ? String(localized: "全不选") : String(localized: "全选")) {
                             if selectedChapterIds.count == downloadedChapters.count {
                                 selectedChapterIds.removeAll()
                             } else {
@@ -291,6 +258,7 @@ struct P2PTransferView: View {
                         }
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(BrandPalette.oceanTeal)
+                        .disabled(downloadedChapters.isEmpty)
                     }
 
                     ForEach(downloadedChapters) { ch in
@@ -305,6 +273,7 @@ struct P2PTransferView: View {
                             HStack {
                                 Image(systemName: checked ? "checkmark.circle.fill" : "circle")
                                     .foregroundStyle(checked ? BrandPalette.clownfishOrange : .secondary)
+                                    .animation(.easeInOut(duration: 0.15), value: checked)
                                 Text(ch.title)
                                     .font(.subheadline)
                                     .foregroundStyle(.primary)
@@ -337,9 +306,10 @@ struct P2PTransferView: View {
         guard let book = selectedBook else { return }
         localError = nil
         isExportingPackage = true
-        exportProgress = 0
+        exportState.progress = 0
         let bookDir = library.bookDirectory(for: book.bookId)
         let chapterSet = selectedChapterIds
+        let throttle = ExportProgressThrottle()
 
         Task {
             do {
@@ -348,8 +318,9 @@ struct P2PTransferView: View {
                     chapterIds: chapterSet,
                     bookDirectory: bookDir
                 ) { prog in
+                    guard throttle.shouldEmit(progress: prog) else { return }
                     Task { @MainActor in
-                        exportProgress = prog
+                        exportState.progress = prog
                     }
                 }
                 isExportingPackage = false
@@ -359,6 +330,82 @@ struct P2PTransferView: View {
                 isExportingPackage = false
                 localError = error.localizedDescription
             }
+        }
+    }
+}
+
+@MainActor
+private final class P2PExportProgressModel: ObservableObject {
+    @Published var progress: Double = 0
+}
+
+private final class ExportProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastUptime: TimeInterval = 0
+
+    func shouldEmit(progress: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if progress >= 1.0 || now - lastUptime >= 0.12 {
+            lastUptime = now
+            return true
+        }
+        return false
+    }
+}
+
+private struct P2PActiveTransferSection: View {
+    let transfer: P2PTransferState
+    @ObservedObject var progress: P2PTransferProgress
+    let onCancel: () -> Void
+
+    var body: some View {
+        Section(transfer.direction == .sending ? String(localized: "正在发送") : String(localized: "正在接收")) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(transfer.bookTitle)
+                        .font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Text("\(Int(round(progress.fraction * 100)))%")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(BrandPalette.clownfishOrange)
+                }
+
+                ProgressView(value: progress.fraction)
+                    .tint(BrandPalette.clownfishOrange)
+
+                HStack {
+                    Text("\(progress.completedFiles)/\(progress.totalFiles) 文件 · \(progress.currentFileName)")
+                        .lineLimit(1)
+                    Spacer()
+                    if progress.speedBytesPerSec > 0 {
+                        Text(String(format: "%.1f MB/s", progress.speedBytesPerSec / (1024 * 1024)))
+                    }
+                }
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+                Button("取消传输", role: .destructive) {
+                    onCancel()
+                }
+                .font(.caption.weight(.semibold))
+            }
+            .padding(.vertical, 4)
+        }
+    }
+}
+
+private struct P2PExportProgressRow: View {
+    @ObservedObject var state: P2PExportProgressModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: state.progress)
+                .tint(BrandPalette.clownfishOrange)
+            Text("正在打包离线书籍... \(Int(round(state.progress * 100)))%")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
     }
 }

@@ -13,6 +13,7 @@ import numpy as np
 import soundfile as sf
 
 from .audio_packager import encode_m4a_loudnorm, synthesize_alignment_chapter, write_json_atomically
+from .i18n import emit_event, t
 from .intro_generator import generate_book_intros
 from .models import DEFAULT_TTS_ENGINE
 from .pipeline import parse_book_to_alignments, restore_epub_illustrations, sync_intro_chapters, verify_book_package
@@ -84,9 +85,9 @@ def cmd_parse(args: argparse.Namespace) -> int:
             count = restore_epub_illustrations(epub_path, book_dir, args.native_helper)
             write_preview_html(book_dir)
         except (OSError, ValueError, RuntimeError) as error:
-            print(f"补回插图失败：{error}", flush=True)
+            print(t("cli.refresh_failed", error=error), flush=True)
             return 1
-        print(f"已补回 {count} 处插图，正文和已生成的音频保持原样。", flush=True)
+        print(t("cli.refresh_done", count=count), flush=True)
         return 0
     if args.auto_intro and not is_pdf:
         generate_book_intros(
@@ -113,7 +114,7 @@ def cmd_parse(args: argparse.Namespace) -> int:
             native_helper=args.native_helper,
         )
     except (OSError, ValueError, RuntimeError) as error:
-        print(f"导入失败：{error}", flush=True)
+        print(t("cli.import_failed", error=error), flush=True)
         return 1
     if args.auto_intro and is_pdf:
         generate_book_intros(book_dir=book_dir, author_gender=gender, ref_lang=args.ref_lang or "",
@@ -121,16 +122,28 @@ def cmd_parse(args: argparse.Namespace) -> int:
         sync_intro_chapters(book_dir)
     write_preview_html(book_dir)
     errs = verify_book_package(book_dir, require_audio=False)
-    print(f"解析完成：{manifest.title}（{manifest.author}，性别={manifest.author_gender}），共 {len(manifest.chapters)} 章")
     print(
-        f"默认音色策略：{manifest.voice_profile.mode} "
-        f"(model={manifest.voice_profile.model_id}, speaker={manifest.voice_profile.speaker}, "
-        f"clone_strategy={manifest.voice_profile.clone_strategy})"
+        t(
+            "cli.parse_done",
+            title=manifest.title,
+            author=manifest.author,
+            gender=manifest.author_gender,
+            count=len(manifest.chapters),
+        )
+    )
+    print(
+        t(
+            "cli.default_voice_strategy",
+            mode=manifest.voice_profile.mode,
+            model=manifest.voice_profile.model_id,
+            speaker=manifest.voice_profile.speaker,
+            clone_strategy=manifest.voice_profile.clone_strategy,
+        )
     )
     for ch in manifest.chapters:
-        print(f"  - {ch.id}: {ch.title} ({ch.sentence_count} 句, {ch.char_count} 字)")
+        print(t("cli.chapter_line", cid=ch.id, title=ch.title, sentences=ch.sentence_count, chars=ch.char_count))
     if errs:
-        print("发现解析校验异常：", errs)
+        print(t("cli.verify_errors"), errs)
         return 1
     return 0
 
@@ -151,13 +164,13 @@ def cmd_generate_intro(args: argparse.Namespace) -> int:
     manifest = sync_intro_chapters(book_dir)
     write_preview_html(book_dir)
     errs = verify_book_package(book_dir, require_audio=False)
-    print(f"导读已生成并同步到《{manifest.get('title')}》，当前共 {len(manifest.get('chapters', []))} 章：")
+    print(t("cli.intro_generated", title=manifest.get("title"), count=len(manifest.get("chapters", []))))
     for ch in manifest.get("chapters", [])[:4]:
-        print(f"  - {ch['id']}: {ch['title']} ({ch['sentence_count']} 句)")
+        print(t("cli.intro_chapter_line", cid=ch["id"], title=ch["title"], sentences=ch["sentence_count"]))
     if sources:
-        print("参考资料来源：", " | ".join(sources))
+        print(t("cli.sources"), " | ".join(sources))
     if errs:
-        print("发现校验异常：", errs)
+        print(t("cli.verify_errors"), errs)
         return 1
     return 0
 
@@ -167,9 +180,9 @@ def cmd_sync_intro(args: argparse.Namespace) -> int:
     manifest = sync_intro_chapters(book_dir)
     write_preview_html(book_dir)
     errs = verify_book_package(book_dir, require_audio=False)
-    print(f"已同步导读章节到《{manifest.get('title')}》，当前共 {len(manifest.get('chapters', []))} 章。")
+    print(t("cli.intro_synced", title=manifest.get("title"), count=len(manifest.get("chapters", []))))
     if errs:
-        print("发现校验异常：", errs)
+        print(t("cli.verify_errors"), errs)
         return 1
     return 0
 
@@ -213,7 +226,7 @@ def cmd_sample_voices(args: argparse.Namespace) -> int:
                     normalize_for_tts(text), instruct=prosody.instruct, language=plan.target_lang,
                 )
                 if not result.audio.size or not np.isfinite(result.audio).all():
-                    raise RuntimeError(f"未生成可试听的语音：{text}")
+                    raise RuntimeError(t("cli.sample_no_speech", text=text))
                 pieces.append(result.audio)
                 pieces.append(np.zeros(int(result.sample_rate * 0.42), dtype=np.float32))
             with TemporaryDirectory(prefix="audiobook-voice-sample-") as folder:
@@ -222,7 +235,7 @@ def cmd_sample_voices(args: argparse.Namespace) -> int:
                 encode_m4a_loudnorm(raw, out_m4a)
         finally:
             provider.unload()
-        print(f"已生成试听：{out_m4a}", flush=True)
+        print(t("cli.sample_generated", path=out_m4a), flush=True)
 
     preset_options = dict(
         book_dir=book_dir,
@@ -245,7 +258,7 @@ def cmd_sample_voices(args: argparse.Namespace) -> int:
     )
 
     if plan.mode == "voice_clone":
-        print("正在生成作者原声试听…", flush=True)
+        print(t("cli.sample_author_start"), flush=True)
         filename = (
             "sample_03_cosyvoice3_rl.m4a"
             if plan.voice_profile.provider == "cosyvoice3-rl"
@@ -254,11 +267,11 @@ def cmd_sample_voices(args: argparse.Namespace) -> int:
         render_sample(plan, filename)
         plan = resolve_book_voice(**preset_options, mode="custom_voice")
     elif args.mode == "auto":
-        print("未检测到作者原声，跳过克隆样本。")
+        print(t("cli.sample_author_missing"))
 
     speaker = plan.speaker or "uncle_fu"
-    label = PRESET_VOICE_LABELS.get(speaker, speaker)
-    print(f"正在生成「{label}」试听…", flush=True)
+    label = t(f"speaker.{speaker}") if speaker in PRESET_VOICE_LABELS else speaker
+    print(t("cli.sample_preset_start", label=label), flush=True)
     filename = f"preset_{speaker}.m4a" if speaker in PRESET_VOICE_LABELS else "sample_02_custom_scholar.m4a"
     render_sample(plan, filename)
     write_preview_html(book_dir)
@@ -269,7 +282,7 @@ def cmd_find_author_voice(args: argparse.Namespace) -> int:
     book_dir = Path(args.book_dir)
     manifest = json.loads((book_dir / "book.json").read_text(encoding="utf-8"))
     if find_public_author_voice(book_dir, manifest.get("author") or "") is None:
-        print("未找到可试听的作者公开原声。", flush=True)
+        print(t("cli.public_voice_not_found"), flush=True)
     return 0
 
 
@@ -281,7 +294,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print("这本书已有合成任务正在运行。", flush=True)
+            print(t("cli.already_running"), flush=True)
             return 1
         return _synthesize_book(args, book_dir, cache_dir)
 
@@ -349,21 +362,28 @@ def _synthesize_book(args: argparse.Namespace, book_dir: Path, cache_dir: Path) 
         manifest.get("voice_key") == plan.voice_key
         or (not has_original_audio and not versions)
     )
-    label = ("作者原声" if plan.mode == "voice_clone"
-             else PRESET_VOICE_LABELS.get(plan.speaker, plan.speaker or "预设音色"))
+    label = (t("cli.voice_author") if plan.mode == "voice_clone"
+             else (t(f"speaker.{plan.speaker}") if plan.speaker in PRESET_VOICE_LABELS
+                   else (plan.speaker or t("cli.voice_preset"))))
     if not use_original and version is None:
         version = {"id": version_id, "label": label, "chapters": []}
     chapters = source_chapters if use_original else {c["id"]: c for c in version["chapters"]}
     if getattr(args, "missing_only", False):
         target_ids = [cid for cid in target_ids if cid not in chapters or
                       _finished_chapter_snapshot(book_dir, chapters[cid]) is None]
-    print(f"本次音色：{label}（{'默认版本' if use_original else '独立版本'}）", flush=True)
+    version_kind = t("cli.version_original") if use_original else t("cli.version_alternate")
+    print(t("cli.selected_voice", label=label, version_kind=version_kind), flush=True)
     if not target_ids:
-        print("所选章节已完成。", flush=True)
+        print(t("cli.chapters_already_done"), flush=True)
         return 0
     print(
-        f"音色解析结果：mode={plan.mode} | model={plan.voice_profile.model_id} | speaker={plan.speaker} | "
-        f"clone_strategy={plan.clone_strategy} | batch_size={batch_size} | voice_key={plan.voice_key}",
+        t(
+            "cli.voice_plan_resolved",
+            mode=plan.mode,
+            model=plan.voice_profile.model_id,
+            speaker=plan.speaker,
+        )
+        + f"clone_strategy={plan.clone_strategy} | batch_size={batch_size} | voice_key={plan.voice_key}",
         flush=True,
     )
 
@@ -379,7 +399,7 @@ def _synthesize_book(args: argparse.Namespace, book_dir: Path, cache_dir: Path) 
         previous_key = checkpoint.get("key") if isinstance(checkpoint, dict) else None
         if isinstance(previous_key, list) and len(previous_key) == 3 and previous_key[0] == task_id:
             if previous_key[1] != plan.voice_key:
-                print("上次任务使用的音色已发生变化。请恢复原来的音色来源，或重新发起合成。", flush=True)
+                print(t("cli.voice_changed_abort"), flush=True)
                 return 1
             if previous_key == checkpoint_key and isinstance(checkpoint.get("completed"), dict):
                 completed = checkpoint["completed"]
@@ -404,11 +424,12 @@ def _synthesize_book(args: argparse.Namespace, book_dir: Path, cache_dir: Path) 
     try:
         for cid in target_ids:
             if cid not in source_chapters:
-                raise ValueError(f"找不到章节：{cid}")
+                raise ValueError(t("cli.chapter_not_found", cid=cid))
             if cid in completed and chapters.get(cid) and completed[cid] == _finished_chapter_snapshot(book_dir, chapters[cid]):
-                print(f"=== 跳过 {cid}: 本次任务已完成 ===", flush=True)
+                print(t("cli.chapter_skip_done", cid=cid), flush=True)
                 continue
-            print(f"\n=== 开始合成章节：{cid} ===", flush=True)
+            emit_event("chapter_start", chapter_id=cid)
+            print(f"\n{t('cli.chapter_start', cid=cid)}", flush=True)
 
             def on_prog(i: int, tot: int, preview: str) -> None:
                 if i == 1 or i == tot or i % progress_every == 0:
@@ -452,9 +473,10 @@ def _synthesize_book(args: argparse.Namespace, book_dir: Path, cache_dir: Path) 
                     if snapshot is not None:
                         completed[cid] = snapshot
                         write_json_atomically(checkpoint_path, {"key": checkpoint_key, "completed": completed})
-                print(f"=== 完成 {cid}: 时长 {dur_ms / 1000:.1f}s | 推理 RTF={rtf:.2f} ===", flush=True)
+                emit_event("chapter_complete", chapter_id=cid, duration_ms=dur_ms)
+                print(t("cli.chapter_complete", cid=cid, duration=dur_ms / 1000, rtf=rtf), flush=True)
             else:
-                print(f"=== 跳过 {cid}: 无可朗读文字 ===", flush=True)
+                print(t("cli.chapter_skip_empty", cid=cid), flush=True)
     finally:
         if provider is not None:
             provider.unload()
@@ -466,16 +488,16 @@ def cmd_verify(args: argparse.Namespace) -> int:
     book_dir = Path(args.book_dir)
     errs = verify_book_package(book_dir, require_audio=not args.no_audio)
     if errs:
-        print("校验失败：")
+        print(t("cli.verify_failed"))
         for e in errs:
             print(" -", e)
         return 1
     manifest = json.loads((book_dir / "book.json").read_text(encoding="utf-8"))
-    print(f"校验通过：《{manifest['title']}》")
+    print(t("cli.verify_passed", title=manifest["title"]))
     for ch in manifest["chapters"]:
         dur = ch["duration_ms"]
-        status = f"{dur / 1000:.1f}s" if dur > 0 else "未合成"
-        print(f"  - {ch['id']:12s} | {ch['sentence_count']:4d} 句 | {status:8s} | {ch['title']}")
+        status = f"{dur / 1000:.1f}s" if dur > 0 else t("cli.not_synthesized")
+        print(t("cli.verify_chapter_line", cid=ch["id"], sentences=ch["sentence_count"], status=status, title=ch["title"]))
     return 0
 
 
@@ -486,7 +508,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
 def cmd_prepare_cosyvoice(args: argparse.Namespace) -> int:
     _, model_dir = prepare_cosyvoice(Path(args.source) if args.source else None)
-    print(f"CosyVoice 3 RL 已就绪：{model_dir}")
+    print(t("cli.cosyvoice_ready", model_dir=model_dir))
     return 0
 
 
@@ -495,7 +517,7 @@ def _handle_termination(signum, _frame) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="audiobook", description="本地有声书与句子级对齐生成管线")
+    parser = argparse.ArgumentParser(prog="audiobook", description=t("cli.description"))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_parse = sub.add_parser("parse", help="导入 EPUB 或 PDF，保留插图并生成阅读数据")

@@ -35,35 +35,25 @@ struct YuTingServerApp: App {
     init() {
         let sharedStore = AppStore()
         _store = StateObject(wrappedValue: sharedStore)
+        // 统一在 App 初始化阶段绑定退出清理回调，确保即便主窗口/菜单弹窗从未打开，Cmd+Q 或系统关机也会释放服务与子进程
+        appDelegate.onTerminate = {
+            MainActor.assumeIsolated {
+                sharedStore.shutdown()
+            }
+        }
     }
 
     var body: some Scene {
         Window("鱼听服务", id: "main") {
             MainWindowView(store: store)
                 .frame(minWidth: 860, minHeight: 580)
-                .onAppear {
-                    let s = store
-                    appDelegate.onTerminate = {
-                        MainActor.assumeIsolated {
-                            s.shutdown()
-                        }
-                    }
-                }
+                .environment(\.locale, store.appLanguage.resolvedLocale)
         }
         .defaultSize(width: 1020, height: 700)
 
         MenuBarExtra {
             MenuBarPopoverView(store: store)
-                .onAppear {
-                    if appDelegate.onTerminate == nil {
-                        let s = store
-                        appDelegate.onTerminate = {
-                            MainActor.assumeIsolated {
-                                s.shutdown()
-                            }
-                        }
-                    }
-                }
+                .environment(\.locale, store.appLanguage.resolvedLocale)
         } label: {
             HStack(spacing: 4) {
                 Image(systemName: store.isServerRunning ? "headphones.circle.fill" : "headphones.circle")

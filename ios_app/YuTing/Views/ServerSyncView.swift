@@ -90,6 +90,10 @@ struct ServerSyncView: View {
                 if hasServerAddress && sync.remoteBooks.isEmpty {
                     await sync.fetchBooks(from: settings.serverURLString)
                 }
+                sync.refreshUnfinishedDownloads(for: sync.remoteBooks, store: library)
+            }
+            .onValueChange(of: sync.remoteBooks.map(\.bookId)) { _ in
+                sync.refreshUnfinishedDownloads(for: sync.remoteBooks, store: library)
             }
         }
     }
@@ -104,8 +108,8 @@ struct ServerSyncView: View {
         let audioCount = Set((remote.chapters + voiceVersions.flatMap(\.chapters)).filter(\.ready).map(\.id)).count
         let audioSize = TimeFormatter.fileSizeSummary(bytes: remote.totalBytes + remote.voiceAudioBytes)
         let summary = audioCount > 0
-            ? "可阅读 \(readableCount) 章 · 音频 \(audioCount) 章 · \(audioSize)"
-            : "可阅读 \(readableCount) 章"
+            ? String(localized: "可阅读 \(readableCount) 章 · 音频 \(audioCount) 章 · \(audioSize)")
+            : String(localized: "可阅读 \(readableCount) 章")
         let hasNewVoiceAudio = voiceVersions.contains { version in
             guard let chapters = localBook?.voiceVersions?.first(where: { $0.id == version.id })?.chapters else {
                 return true
@@ -117,7 +121,7 @@ struct ServerSyncView: View {
         }
         let needsUpdate = localReadableCount < readableCount || localReadyCount < remote.readyChapters || hasNewVoiceAudio
         let isDownloadingThis = sync.downloadingBookId == remote.bookId
-        let canResume = sync.hasUnfinishedDownload(remote, store: library)
+        let canResume = sync.unfinishedBookIds.contains(remote.bookId)
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
@@ -135,7 +139,7 @@ struct ServerSyncView: View {
                         .foregroundStyle(.secondary)
 
                     if !voiceVersions.isEmpty {
-                        Text("附加音色 " + voiceVersions.map(\.label).joined(separator: "、"))
+                        Text(String(localized: "附加音色 \(ListFormatter.localizedString(byJoining: voiceVersions.map(\.label)))"))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
@@ -183,31 +187,21 @@ struct ServerSyncView: View {
                 }
             }
 
-            downloadDetails(sync.downloadStatuses[remote.bookId], canResume: canResume, needsUpdate: needsUpdate)
+            if isDownloadingThis {
+                SyncActiveProgressRow(progress: sync.activeProgress, bookId: remote.bookId)
+            } else {
+                downloadDetails(sync.downloadStatuses[remote.bookId], canResume: canResume, needsUpdate: needsUpdate)
+            }
         }
         .padding(.vertical, 6)
+        .animation(.easeInOut(duration: 0.2), value: isDownloadingThis)
     }
 
     @ViewBuilder
     private func downloadDetails(_ status: SyncService.DownloadStatus?, canResume: Bool, needsUpdate: Bool) -> some View {
         switch status {
-        case let .downloading(progress, message):
-            if let progress {
-                VStack(alignment: .leading, spacing: 5) {
-                    ProgressView(value: progress)
-                        .tint(BrandPalette.clownfishOrange)
-                        .accessibilityLabel("下载进度")
-                    Text(message)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            } else {
-                ProgressView(message)
-                    .controlSize(.small)
-                    .tint(BrandPalette.clownfishOrange)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        case .downloading:
+            EmptyView()
         case let .paused(message):
             Text(message)
                 .font(.caption)
@@ -225,6 +219,32 @@ struct ServerSyncView: View {
         case nil:
             if canResume {
                 Text("已保存下载进度")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct SyncActiveProgressRow: View {
+    @ObservedObject var progress: SyncTransferProgress
+    let bookId: String
+
+    var body: some View {
+        if progress.bookId == bookId {
+            if let value = progress.progress {
+                VStack(alignment: .leading, spacing: 5) {
+                    ProgressView(value: value)
+                        .tint(BrandPalette.clownfishOrange)
+                        .accessibilityLabel("下载进度")
+                    Text(progress.message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                ProgressView(progress.message)
+                    .controlSize(.small)
+                    .tint(BrandPalette.clownfishOrange)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

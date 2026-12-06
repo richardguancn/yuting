@@ -9,11 +9,19 @@ struct VocabularyBookView: View {
     @State private var selectedItem: SavedCharacter?
 
     private enum VocabFilter: String, CaseIterable, Identifiable {
-        case learning = "待学习"
-        case mastered = "已认识"
-        case all = "全部"
+        case learning
+        case mastered
+        case all
 
         var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .learning: return String(localized: "待学习")
+            case .mastered: return String(localized: "已认识")
+            case .all: return String(localized: "全部")
+            }
+        }
     }
 
     private let columns = [
@@ -35,7 +43,7 @@ struct VocabularyBookView: View {
         VStack(spacing: 0) {
             Picker("筛选", selection: $filter) {
                 ForEach(VocabFilter.allCases) { item in
-                    Text(item.rawValue).tag(item)
+                    Text(item.displayName).tag(item)
                 }
             }
             .pickerStyle(.segmented)
@@ -71,19 +79,13 @@ struct VocabularyBookView: View {
     }
 
     private var emptyView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "character.book.closed.zh")
-                .font(.system(size: 54))
-                .foregroundStyle(BrandPalette.clownfishOrange.opacity(0.85))
-            Text(filter == .learning ? "暂时没有待学习的生字" : "生字本还是空的")
-                .font(.headline)
-            Text("读书时点击不认识的汉字，点一下“加入生字本”，就会出现在这里。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 36)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        EmptyStatePlaceholder(
+            systemImage: "character.book.closed.zh",
+            iconSize: 54,
+            iconColor: BrandPalette.clownfishOrange.opacity(0.85),
+            title: filter == .learning ? String(localized: "暂时没有待学习的生字") : String(localized: "生字本还是空的"),
+            subtitle: String(localized: "读书时点击不认识的汉字，点一下“加入生字本”，就会出现在这里。")
+        )
     }
 
     private func vocabCard(_ item: SavedCharacter) -> some View {
@@ -119,7 +121,7 @@ struct VocabularyBookView: View {
                 vocabulary.toggleMastered(id: item.id)
             } label: {
                 Label(
-                    item.isMastered ? "已认识" : "我认识啦",
+                    item.isMastered ? String(localized: "已认识") : String(localized: "我认识啦"),
                     systemImage: item.isMastered ? "checkmark.circle.fill" : "circle"
                 )
                 .font(.caption.weight(.semibold))
@@ -147,7 +149,6 @@ private struct SavedCharacterDetailSheet: View {
     @ObservedObject var vocabulary: VocabularyStore
     var onJumpToBook: ((SavedCharacter) -> Void)?
 
-    @ObservedObject private var speech = CharacterSpeechService.shared
     @Environment(\.dismiss) private var dismiss
 
     private var liveItem: SavedCharacter {
@@ -155,116 +156,58 @@ private struct SavedCharacterDetailSheet: View {
     }
 
     var body: some View {
-        AppNavigationView {
-            ScrollView {
-                VStack(spacing: 16) {
-                    VStack(spacing: 12) {
-                        PinyinSiXianGeView(
-                            pinyin: liveItem.pinyin.isEmpty ? "—" : liveItem.pinyin,
-                            fontSize: 34,
-                            height: 68
+        CharacterLearningCardContainer(
+            navTitle: String(localized: "生字复习"),
+            character: liveItem.character,
+            pinyin: liveItem.pinyin,
+            allPinyins: liveItem.allPinyins,
+            contextTitle: String(localized: "出处：《\(liveItem.bookTitle)》"),
+            contextSentence: liveItem.contextSentence,
+            speakButtonTitle: String(localized: "读一读")
+        ) {
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    Button {
+                        vocabulary.toggleMastered(id: liveItem.id)
+                    } label: {
+                        Label(
+                            liveItem.isMastered ? String(localized: "移回待学习") : String(localized: "标为已认识"),
+                            systemImage: liveItem.isMastered ? "arrow.uturn.backward" : "checkmark.seal.fill"
                         )
-                        .frame(maxWidth: 240)
-
-                        TianZiGeCharView(character: liveItem.character, boxSize: 136, fontSize: 84)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(BrandPalette.oceanTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
+                        .foregroundStyle(BrandPalette.oceanTeal)
                     }
-                    .padding(18)
-                    .frame(maxWidth: .infinity)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 20))
+                    .buttonStyle(.plain)
 
-                    if liveItem.allPinyins.count > 1 {
-                        HStack {
-                            Text("多音字其他读音：")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                            Text(liveItem.allPinyins.joined(separator: " / "))
-                                .font(PinyinFont.swiftUIFont(size: 16))
-                                .foregroundStyle(.primary)
-                            Spacer()
-                        }
-                        .padding(14)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("出处：《\(liveItem.bookTitle)》")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(liveItem.contextSentence)
-                            .font(.body)
-                            .lineSpacing(5)
-                    }
-                    .padding(14)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-
-                    VStack(spacing: 10) {
+                    if let onJumpToBook {
                         Button {
-                            speech.speak(liveItem.character, rate: 0.34)
+                            let chosen = liveItem
+                            dismiss()
+                            onJumpToBook(chosen)
                         } label: {
-                            Label("读一读", systemImage: "speaker.wave.2.fill")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
-                                .background(BrandPalette.clownfishOrange, in: RoundedRectangle(cornerRadius: 14))
-                                .foregroundStyle(.white)
-                        }
-                        .buttonStyle(.plain)
-
-                        HStack(spacing: 10) {
-                            Button {
-                                vocabulary.toggleMastered(id: liveItem.id)
-                            } label: {
-                                Label(
-                                    liveItem.isMastered ? "移回待学习" : "标为已认识",
-                                    systemImage: liveItem.isMastered ? "arrow.uturn.backward" : "checkmark.seal.fill"
-                                )
+                            Label("去原书听", systemImage: "book.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
-                                .background(BrandPalette.oceanTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 12))
-                                .foregroundStyle(BrandPalette.oceanTeal)
-                            }
-                            .buttonStyle(.plain)
-
-                            if let onJumpToBook {
-                                Button {
-                                    let chosen = liveItem
-                                    dismiss()
-                                    onJumpToBook(chosen)
-                                } label: {
-                                    Label("去原书听", systemImage: "book.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 12)
-                                        .background(BrandPalette.oceanTeal, in: RoundedRectangle(cornerRadius: 12))
-                                        .foregroundStyle(.white)
-                                }
-                                .buttonStyle(.plain)
-                            }
+                                .background(BrandPalette.oceanTeal, in: RoundedRectangle(cornerRadius: 12))
+                                .foregroundStyle(.white)
                         }
-
-                        Button(role: .destructive) {
-                            vocabulary.delete(id: liveItem.id)
-                            dismiss()
-                        } label: {
-                            Label("从生字本移除", systemImage: "trash")
-                                .font(.footnote.weight(.medium))
-                                .padding(.vertical, 8)
-                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .padding(16)
-            }
-            .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("生字复习")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("关闭") { dismiss() }
+
+                Button(role: .destructive) {
+                    vocabulary.delete(id: liveItem.id)
+                    dismiss()
+                } label: {
+                    Label("从生字本移除", systemImage: "trash")
+                        .font(.footnote.weight(.medium))
+                        .padding(.vertical, 8)
                 }
             }
         }
-        .appSheetHeight(allowsLarge: true)
     }
 }

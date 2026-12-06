@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 struct ModelSettingsView: View {
@@ -6,6 +5,33 @@ struct ModelSettingsView: View {
 
     var body: some View {
         Form {
+            Section("应用语言") {
+                Picker("界面语言", selection: $store.appLanguage) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        if lang == .system {
+                            Text(lang.displayName).tag(lang)
+                        } else {
+                            Text(verbatim: lang.displayName).tag(lang)
+                        }
+                    }
+                }
+
+                if store.needsLanguageRestart {
+                    HStack(spacing: 10) {
+                        Label("重新启动应用后所有界面将完全生效。", systemImage: "arrow.clockwise.circle")
+                            .font(.caption)
+                            .foregroundStyle(BrandPalette.clownfishOrange)
+                        Spacer()
+                        Button("立即重启") {
+                            store.relaunchApp()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BrandPalette.clownfishOrange)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
             Section("合成模型") {
                 Picker("默认模型", selection: $store.config.ttsEngine) {
                     ForEach(TTSEngine.allCases) { engine in
@@ -21,45 +47,19 @@ struct ModelSettingsView: View {
             }
 
             Section("Qwen 模型配置") {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("内置音色模型 (CustomVoice)")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Menu("常用预设") {
-                            ForEach(PipelineConfig.presetCustomVoiceModels, id: \.self) { model in
-                                Button(model) {
-                                    store.config.customVoiceModelId = model
-                                }
-                            }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                    }
-                    TextField("mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16", text: $store.config.customVoiceModelId)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(.callout, design: .monospaced))
-                }
+                modelField(
+                    title: String(localized: "内置音色模型 (CustomVoice)"),
+                    placeholder: "mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16",
+                    presets: PipelineConfig.presetCustomVoiceModels,
+                    value: $store.config.customVoiceModelId
+                )
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("声音克隆模型 (VoiceClone Base)")
-                            .font(.subheadline.weight(.medium))
-                        Spacer()
-                        Menu("常用预设") {
-                            ForEach(PipelineConfig.presetVoiceCloneModels, id: \.self) { model in
-                                Button(model) {
-                                    store.config.voiceCloneModelId = model
-                                }
-                            }
-                        }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                    }
-                    TextField("mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit", text: $store.config.voiceCloneModelId)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(.callout, design: .monospaced))
-                }
+                modelField(
+                    title: String(localized: "声音克隆模型 (VoiceClone Base)"),
+                    placeholder: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
+                    presets: PipelineConfig.presetVoiceCloneModels,
+                    value: $store.config.voiceCloneModelId
+                )
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
@@ -105,7 +105,7 @@ struct ModelSettingsView: View {
             }
 
             Section("中文配音") {
-                LabeledContent("章节合成", value: "优先查找作者原声")
+                LabeledContent("章节合成", value: String(localized: "优先查找作者原声"))
 
                 Picker("默认备用音色", selection: $store.config.defaultSpeaker) {
                     PresetSpeakerOptions()
@@ -128,32 +128,9 @@ struct ModelSettingsView: View {
             }
 
             Section("Qwen 推理与并行设置") {
-                HStack {
-                    Text("Temperature")
-                        .frame(width: 140, alignment: .leading)
-                    Slider(value: $store.config.temperature, in: 0.1...1.2, step: 0.05)
-                    Text(String(format: "%.2f", store.config.temperature))
-                        .font(.system(.callout, design: .monospaced))
-                        .frame(width: 48, alignment: .trailing)
-                }
-
-                HStack {
-                    Text("Top-P")
-                        .frame(width: 140, alignment: .leading)
-                    Slider(value: $store.config.topP, in: 0.5...1.0, step: 0.05)
-                    Text(String(format: "%.2f", store.config.topP))
-                        .font(.system(.callout, design: .monospaced))
-                        .frame(width: 48, alignment: .trailing)
-                }
-
-                HStack {
-                    Text("Repetition Penalty")
-                        .frame(width: 140, alignment: .leading)
-                    Slider(value: $store.config.repetitionPenalty, in: 1.0...1.5, step: 0.05)
-                    Text(String(format: "%.2f", store.config.repetitionPenalty))
-                        .font(.system(.callout, design: .monospaced))
-                        .frame(width: 48, alignment: .trailing)
-                }
+                parameterSlider("Temperature", value: $store.config.temperature, range: 0.1...1.2)
+                parameterSlider("Top-P", value: $store.config.topP, range: 0.5...1.0)
+                parameterSlider("Repetition Penalty", value: $store.config.repetitionPenalty, range: 1.0...1.5)
 
                 Stepper(value: $store.config.batchSize, in: 1...8) {
                     HStack {
@@ -196,7 +173,9 @@ struct ModelSettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.callout, design: .monospaced))
                     Button("选择...") {
-                        pickDirectory { store.config.pipelineDir = $0 }
+                        if let url = FilePanelHelper.pick(chooseDirectories: true, chooseFiles: false) {
+                            store.config.pipelineDir = url.path
+                        }
                     }
                 }
 
@@ -205,12 +184,14 @@ struct ModelSettingsView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.callout, design: .monospaced))
                     Button("选择...") {
-                        pickFile { store.config.uvPath = $0 }
+                        if let url = FilePanelHelper.pick(chooseDirectories: false, chooseFiles: true) {
+                            store.config.uvPath = url.path
+                        }
                     }
                 }
 
                 HStack(spacing: 14) {
-                    envBadge("管线目录", ok: store.environmentStatus.pipelineDirExists)
+                    envBadge(String(localized: "管线目录"), ok: store.environmentStatus.pipelineDirExists)
                     envBadge(".venv/audiobook", ok: store.environmentStatus.venvAudiobookExists)
                     envBadge("uv", ok: store.environmentStatus.uvExists)
                     envBadge("ffmpeg", ok: store.environmentStatus.ffmpegExists)
@@ -228,11 +209,18 @@ struct ModelSettingsView: View {
                 HStack {
                     Spacer()
                     Button("恢复默认模型与参数") {
-                        let port = store.config.port
-                        let dir = store.config.audiobooksDir
+                        // 仅重置模型与生成参数，保留服务、LLM API Key 与环境路径配置
+                        let current = store.config
                         var reset = PipelineConfig.default
-                        reset.port = port
-                        reset.audiobooksDir = dir
+                        reset.port = current.port
+                        reset.autoStartServer = current.autoStartServer
+                        reset.audiobooksDir = current.audiobooksDir
+                        reset.pipelineDir = current.pipelineDir
+                        reset.uvPath = current.uvPath
+                        reset.llmBaseURL = current.llmBaseURL
+                        reset.llmAPIKey = current.llmAPIKey
+                        reset.llmModel = current.llmModel
+                        reset.autoGenerateIntroOnImport = current.autoGenerateIntroOnImport
                         store.config = reset
                     }
                     .buttonStyle(.bordered)
@@ -243,33 +231,46 @@ struct ModelSettingsView: View {
         .navigationTitle("模型与配置")
     }
 
+    private func modelField(
+        title: String,
+        placeholder: String,
+        presets: [String],
+        value: Binding<String>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title).font(.subheadline.weight(.medium))
+                Spacer()
+                Menu("常用预设") {
+                    ForEach(presets, id: \.self) { model in
+                        Button(model) { value.wrappedValue = model }
+                    }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            TextField(placeholder, text: value)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.callout, design: .monospaced))
+        }
+    }
+
+    private func parameterSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        HStack {
+            Text(title).frame(width: 140, alignment: .leading)
+            Slider(value: value, in: range, step: 0.05)
+            Text(String(format: "%.2f", value.wrappedValue))
+                .font(.system(.callout, design: .monospaced))
+                .frame(width: 48, alignment: .trailing)
+        }
+    }
+
     private func envBadge(_ name: String, ok: Bool) -> some View {
         HStack(spacing: 4) {
             Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle.fill")
                 .foregroundStyle(ok ? .green : .red)
                 .font(.caption)
-            Text(name)
-                .font(.caption)
-        }
-    }
-
-    private func pickDirectory(onPick: (String) -> Void) {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            onPick(url.path)
-        }
-    }
-
-    private func pickFile(onPick: (String) -> Void) {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = false
-        panel.canChooseFiles = true
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            onPick(url.path)
+            Text(name).font(.caption)
         }
     }
 }

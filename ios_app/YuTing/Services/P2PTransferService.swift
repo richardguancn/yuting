@@ -28,17 +28,6 @@ struct P2PTransferState: Equatable {
     let direction: Direction
     let peerName: String
     let bookTitle: String
-    var totalFiles: Int
-    var completedFiles: Int
-    var totalBytes: Int64
-    var completedBytes: Int64
-    var currentFileName: String
-    var speedBytesPerSec: Double
-
-    var fraction: Double {
-        guard totalBytes > 0 else { return totalFiles > 0 ? Double(completedFiles) / Double(totalFiles) : 0 }
-        return min(1.0, max(0.0, Double(completedBytes) / Double(totalBytes)))
-    }
 }
 
 private enum P2PControlMessage: Codable {
@@ -58,6 +47,46 @@ private enum P2PControlMessage: Codable {
 }
 
 @MainActor
+final class P2PTransferProgress: ObservableObject {
+    @Published var completedBytes: Int64 = 0
+    @Published var totalBytes: Int64 = 1
+    @Published var completedFiles: Int = 0
+    @Published var totalFiles: Int = 0
+    @Published var currentFileName: String = ""
+    @Published var speedBytesPerSec: Double = 0
+
+    var fraction: Double {
+        guard totalBytes > 0 else { return totalFiles > 0 ? Double(completedFiles) / Double(totalFiles) : 0 }
+        return min(1.0, max(0.0, Double(completedBytes) / Double(totalBytes)))
+    }
+
+    func reset(totalBytes: Int64 = 1, totalFiles: Int = 0, currentFileName: String = "") {
+        self.completedBytes = 0
+        self.totalBytes = max(1, totalBytes)
+        self.completedFiles = 0
+        self.totalFiles = totalFiles
+        self.currentFileName = currentFileName
+        self.speedBytesPerSec = 0
+    }
+}
+
+private final class KVOProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastUptime: TimeInterval = 0
+
+    func shouldEmit(fractionCompleted: Double) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let now = ProcessInfo.processInfo.systemUptime
+        if fractionCompleted >= 1.0 || now - lastUptime >= 0.15 {
+            lastUptime = now
+            return true
+        }
+        return false
+    }
+}
+
+@MainActor
 final class P2PTransferService: NSObject, ObservableObject {
     static let serviceType = "yuting-p2p"
 
@@ -69,6 +98,7 @@ final class P2PTransferService: NSObject, ObservableObject {
     @Published var statusMessage: String?
     @Published var errorMessage: String?
 
+    let transferProgress = P2PTransferProgress()
     let localPeerID: MCPeerID
 
     private var session: MCSession?
@@ -85,22 +115,25 @@ final class P2PTransferService: NSObject, ObservableObject {
         entries: [(relativePath: String, url: URL, bytes: Int64)]
     )?
 
-    private var activeReceivingMeta: (
-        offer: P2PIncomingOffer,
-        stagingDir: URL,
-        expectedBytes: Int64,
-        expectedFiles: Int,
-        finishedFileBytes: Int64,
-        finishedFileCount: Int
-    )?
+    private struct ReceivingMeta {
+        let offer: P2PIncomingOffer
+        let stagingDir: URL
+        let fileSizeByPath: [String: Int64]
+        let expectedBytes: Int64
+        var finishedFileBytes: Int64
+        var gate: P2PReceiveCompletionGate
+    }
 
+    private var activeReceivingMeta: ReceivingMeta?
+    private var activePeerID: MCPeerID?
+    private var activeSendProgress: Progress?
     private var progressObservation: NSKeyValueObservation?
     private var lastSpeedSampleTime = Date()
     private var lastSpeedSampleBytes: Int64 = 0
 
     override init() {
         let savedName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.localPeerID = MCPeerID(displayName: savedName.isEmpty ? "鱼听设备" : savedName)
+        self.localPeerID = MCPeerID(displayName: savedName.isEmpty ? String(localized: "鱼听设备") : savedName)
         super.init()
     }
 
@@ -128,7 +161,7 @@ final class P2PTransferService: NSObject, ObservableObject {
         newBrowser.startBrowsingForPeers()
         isActive = true
         errorMessage = nil
-        statusMessage = "正在搜索附近的「鱼听」设备..."
+        statusMessage = String(localized: "正在搜索附近的「鱼听」设备...")
     }
 
     func stopDiscovery() {
@@ -148,47 +181,56 @@ final class P2PTransferService: NSObject, ObservableObject {
 
     func invitePeer(_ peer: MCPeerID) {
         guard let session, let browser else { return }
-        statusMessage = "正在向「\(peer.displayName)」发起连接..."
+        statusMessage = String(localized: "正在向「\(peer.displayName)」发起连接...")
         browser.invitePeer(peer, to: session, withContext: nil, timeout: 25)
     }
 
     func sendBook(_ book: BookManifest, chapterIds: Set<String>?, to peer: MCPeerID) {
         guard let library, let session else {
-            errorMessage = "当前未建立 P2P 连接。"
+            errorMessage = String(localized: "当前未建立 P2P 连接。")
             return
         }
         guard activeTransfer == nil && pendingOutbound == nil else {
-            errorMessage = "当前已有传书任务正在进行。"
+            errorMessage = String(localized: "当前已有传书任务正在进行。")
             return
         }
 
-        do {
-            let bookDir = library.bookDirectory(for: book.bookId)
-            let rawEntries = try BookPackageArchiver.collectExportEntries(
-                book: book,
-                chapterIds: chapterIds,
-                bookDirectory: bookDir
-            )
-            let mappedEntries = rawEntries.map { (relativePath: $0.relativePath, url: $0.url, bytes: Int64($0.size)) }
-            let descriptors = mappedEntries.map { P2PFileDescriptor(relativePath: $0.relativePath, bytes: $0.bytes) }
-            let totalBytes = descriptors.reduce(Int64(0)) { $0 + $1.bytes }
-            let transferId = UUID().uuidString
+        let bookDir = library.bookDirectory(for: book.bookId)
+        let transferId = UUID().uuidString
+        let readyCount = chapterIds?.count ?? library.downloadedChapterCount(for: book)
+        statusMessage = String(localized: "正在准备《\(book.title)》传输清单...")
 
-            pendingOutbound = (transferId, peer, book, mappedEntries)
-            let msg = P2PControlMessage.offer(
-                transferId: transferId,
-                bookId: book.bookId,
-                bookTitle: book.title,
-                bookAuthor: book.author,
-                chapterCount: chapterIds?.count ?? book.chapters.count,
-                totalBytes: totalBytes,
-                files: descriptors
-            )
-            try sendControl(msg, to: peer, via: session)
-            statusMessage = "已向「\(peer.displayName)」发送传书请求，等待对方确认..."
-        } catch {
-            pendingOutbound = nil
-            errorMessage = error.localizedDescription
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let rawEntries = try await BookPackageArchiver.collectExportEntriesAsync(
+                    book: book,
+                    chapterIds: chapterIds,
+                    bookDirectory: bookDir
+                )
+                guard self.session === session, self.activeTransfer == nil, self.pendingOutbound == nil else { return }
+                let mappedEntries = rawEntries.map { (relativePath: $0.relativePath, url: $0.url, bytes: Int64($0.size)) }
+                let descriptors = mappedEntries.map { P2PFileDescriptor(relativePath: $0.relativePath, bytes: $0.bytes) }
+                let totalBytes = descriptors.reduce(Int64(0)) { $0 + $1.bytes }
+
+                self.pendingOutbound = (transferId, peer, book, mappedEntries)
+                self.activePeerID = peer
+                let msg = P2PControlMessage.offer(
+                    transferId: transferId,
+                    bookId: book.bookId,
+                    bookTitle: book.title,
+                    bookAuthor: book.author,
+                    chapterCount: max(1, readyCount),
+                    totalBytes: totalBytes,
+                    files: descriptors
+                )
+                try self.sendControl(msg, to: peer, via: session)
+                self.statusMessage = String(localized: "已向「\(peer.displayName)」发送传书请求，等待对方确认...")
+            } catch {
+                self.pendingOutbound = nil
+                self.activePeerID = nil
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -201,19 +243,37 @@ final class P2PTransferService: NSObject, ObservableObject {
 
         if !accept {
             try? sendControl(.reject(transferId: offer.id), to: offer.peer, via: session)
-            statusMessage = "已拒绝接收《\(offer.bookTitle)》。"
+            statusMessage = String(localized: "已拒绝接收《\(offer.bookTitle)》。")
             return
         }
 
-        // 计算本地已存在且字节大小一致的文件，支持增量跳过
+        guard YuTingPathSafety.isValidBookId(offer.bookId) else {
+            try? sendControl(.reject(transferId: offer.id), to: offer.peer, via: session)
+            errorMessage = String(localized: "传书包含无效书籍标识：\(offer.bookId)")
+            return
+        }
+
         let fm = FileManager.default
         let destDir = library.bookDirectory(for: offer.bookId)
+        guard YuTingPathSafety.isDescendant(destDir, ofRoot: library.rootDirectory) else {
+            try? sendControl(.reject(transferId: offer.id), to: offer.peer, via: session)
+            errorMessage = String(localized: "不安全的目标书籍路径。")
+            return
+        }
+
         var skipPaths: [String] = []
         var expectedBytes: Int64 = 0
         var expectedFiles = 0
+        var sizeByPath: [String: Int64] = [:]
 
         for file in offer.files {
-            if file.relativePath != "book.json" && BookPackageArchiver.isSafeRelativePath(file.relativePath) {
+            guard BookPackageArchiver.isSafeRelativePath(file.relativePath) else {
+                try? sendControl(.reject(transferId: offer.id), to: offer.peer, via: session)
+                errorMessage = String(localized: "传书包含不安全文件路径：\(file.relativePath)")
+                return
+            }
+            sizeByPath[file.relativePath] = file.bytes
+            if file.relativePath != "book.json" {
                 let localURL = destDir.appendingPathComponent(file.relativePath)
                 let localBytes = (try? fm.attributesOfItem(atPath: localURL.path)[.size] as? NSNumber)?.int64Value ?? -1
                 if localBytes == file.bytes && localBytes > 0 {
@@ -229,25 +289,25 @@ final class P2PTransferService: NSObject, ObservableObject {
         try? fm.removeItem(at: stagingDir)
         try? fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
 
-        activeReceivingMeta = (
+        activeReceivingMeta = ReceivingMeta(
             offer: offer,
             stagingDir: stagingDir,
+            fileSizeByPath: sizeByPath,
             expectedBytes: max(1, expectedBytes),
-            expectedFiles: max(1, expectedFiles),
             finishedFileBytes: 0,
-            finishedFileCount: 0
+            gate: P2PReceiveCompletionGate(expectedFiles: expectedFiles)
+        )
+        activePeerID = offer.peer
+        transferProgress.reset(
+            totalBytes: max(1, expectedBytes),
+            totalFiles: max(1, expectedFiles),
+            currentFileName: String(localized: "准备接收...")
         )
         activeTransfer = P2PTransferState(
             id: offer.id,
             direction: .receiving,
             peerName: offer.peer.displayName,
-            bookTitle: offer.bookTitle,
-            totalFiles: max(1, expectedFiles),
-            completedFiles: 0,
-            totalBytes: max(1, expectedBytes),
-            completedBytes: 0,
-            currentFileName: "准备接收...",
-            speedBytesPerSec: 0
+            bookTitle: offer.bookTitle
         )
         UIApplication.shared.isIdleTimerDisabled = true
         lastSpeedSampleTime = Date()
@@ -255,14 +315,16 @@ final class P2PTransferService: NSObject, ObservableObject {
 
         do {
             try sendControl(.accept(transferId: offer.id, skipRelativePaths: skipPaths), to: offer.peer, via: session)
-            statusMessage = "正在从「\(offer.peer.displayName)」接收《\(offer.bookTitle)》..."
+            statusMessage = String(localized: "正在从「\(offer.peer.displayName)」接收《\(offer.bookTitle)》...")
         } catch {
             cleanupTransferState()
-            errorMessage = "回复确认失败：\(error.localizedDescription)"
+            errorMessage = String(localized: "回复确认失败：\(error.localizedDescription)")
         }
     }
 
     func cancelActiveTransfer() {
+        activeSendProgress?.cancel()
+        activeSendProgress = nil
         guard let transfer = activeTransfer, let session else {
             cleanupTransferState()
             return
@@ -272,7 +334,7 @@ final class P2PTransferService: NSObject, ObservableObject {
         } else if let recv = activeReceivingMeta, recv.offer.id == transfer.id {
             try? sendControl(.cancel(transferId: transfer.id), to: recv.offer.peer, via: session)
         }
-        statusMessage = "已取消传输。"
+        statusMessage = String(localized: "已取消传输。")
         cleanupTransferState()
     }
 
@@ -289,18 +351,18 @@ final class P2PTransferService: NSObject, ObservableObject {
         let filesToSend = pending.entries.filter { !skipPaths.contains($0.relativePath) }
         let totalBytes = max(1, filesToSend.reduce(Int64(0)) { $0 + $1.bytes })
 
+        transferProgress.reset(
+            totalBytes: totalBytes,
+            totalFiles: max(1, filesToSend.count),
+            currentFileName: String(localized: "开始发送...")
+        )
         activeTransfer = P2PTransferState(
             id: transferId,
             direction: .sending,
             peerName: pending.peer.displayName,
-            bookTitle: pending.book.title,
-            totalFiles: max(1, filesToSend.count),
-            completedFiles: 0,
-            totalBytes: totalBytes,
-            completedBytes: 0,
-            currentFileName: "开始发送...",
-            speedBytesPerSec: 0
+            bookTitle: pending.book.title
         )
+        activePeerID = pending.peer
         UIApplication.shared.isIdleTimerDisabled = true
         lastSpeedSampleTime = Date()
         lastSpeedSampleBytes = 0
@@ -313,7 +375,7 @@ final class P2PTransferService: NSObject, ObservableObject {
                       let activeSession = self.session else {
                     return
                 }
-                self.activeTransfer?.currentFileName = (item.relativePath as NSString).lastPathComponent
+                self.transferProgress.currentFileName = (item.relativePath as NSString).lastPathComponent
                 let resourceName = "\(transferId)|\(item.relativePath)"
 
                 let success = await self.sendSingleResource(
@@ -325,18 +387,20 @@ final class P2PTransferService: NSObject, ObservableObject {
                     fileBytes: item.bytes
                 )
                 guard success else {
-                    self.errorMessage = "发送文件失败：\(item.relativePath)"
-                    self.cleanupTransferState()
+                    if self.activeTransfer?.id == transferId {
+                        self.errorMessage = String(localized: "发送文件失败：\(item.relativePath)")
+                        self.cleanupTransferState()
+                    }
                     return
                 }
                 accumulatedBytes += item.bytes
-                self.activeTransfer?.completedFiles = idx + 1
-                self.activeTransfer?.completedBytes = accumulatedBytes
+                self.transferProgress.completedFiles = idx + 1
+                self.transferProgress.completedBytes = min(self.transferProgress.totalBytes, accumulatedBytes)
             }
 
             if self.activeTransfer?.id == transferId, let activeSession = self.session {
                 try? self.sendControl(.completed(transferId: transferId), to: pending.peer, via: activeSession)
-                self.statusMessage = "《\(pending.book.title)》已成功点对点发送给「\(pending.peer.displayName)」！"
+                self.statusMessage = String(localized: "《\(pending.book.title)》已成功点对点发送给「\(pending.peer.displayName)」！")
                 self.cleanupTransferState()
             }
         }
@@ -358,6 +422,7 @@ final class P2PTransferService: NSObject, ObservableObject {
                     resumed = true
                     self.progressObservation?.invalidate()
                     self.progressObservation = nil
+                    self.activeSendProgress = nil
                     continuation.resume(returning: ok)
                 }
             }
@@ -367,8 +432,12 @@ final class P2PTransferService: NSObject, ObservableObject {
             }
 
             if let progress {
+                self.activeSendProgress = progress
+                let throttle = KVOProgressThrottle()
                 self.progressObservation = progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
-                    let doneInFile = Int64(Double(fileBytes) * prog.fractionCompleted)
+                    let fraction = prog.fractionCompleted
+                    guard throttle.shouldEmit(fractionCompleted: fraction) else { return }
+                    let doneInFile = Int64(Double(fileBytes) * fraction)
                     Task { @MainActor [weak self] in
                         self?.updateTransferProgress(totalCompletedBytes: baseBytes + doneInFile)
                     }
@@ -380,17 +449,17 @@ final class P2PTransferService: NSObject, ObservableObject {
     }
 
     private func updateTransferProgress(totalCompletedBytes: Int64) {
-        guard var transfer = activeTransfer else { return }
-        transfer.completedBytes = min(transfer.totalBytes, max(0, totalCompletedBytes))
+        guard activeTransfer != nil else { return }
+        let clamped = min(transferProgress.totalBytes, max(0, totalCompletedBytes))
+        transferProgress.completedBytes = clamped
         let now = Date()
         let dt = now.timeIntervalSince(lastSpeedSampleTime)
         if dt >= 0.45 {
-            let deltaBytes = max(0, transfer.completedBytes - lastSpeedSampleBytes)
-            transfer.speedBytesPerSec = Double(deltaBytes) / dt
+            let deltaBytes = max(0, clamped - lastSpeedSampleBytes)
+            transferProgress.speedBytesPerSec = Double(deltaBytes) / dt
             lastSpeedSampleTime = now
-            lastSpeedSampleBytes = transfer.completedBytes
+            lastSpeedSampleBytes = clamped
         }
-        activeTransfer = transfer
     }
 
     private func handleControlMessage(_ data: Data, from peer: MCPeerID) {
@@ -410,53 +479,81 @@ final class P2PTransferService: NSObject, ObservableObject {
             )
 
         case let .accept(transferId, skipRelativePaths):
-            statusMessage = "对方已接受，正在高速直传..."
+            statusMessage = String(localized: "对方已接受，正在高速直传...")
             beginSendingFiles(transferId: transferId, skipPaths: Set(skipRelativePaths))
 
         case let .reject(transferId):
             if pendingOutbound?.transferId == transferId {
-                statusMessage = "「\(peer.displayName)」拒绝了本次传书。"
+                statusMessage = String(localized: "「\(peer.displayName)」拒绝了本次传书。")
                 cleanupTransferState()
             }
 
         case let .cancel(transferId):
             if activeTransfer?.id == transferId || pendingOutbound?.transferId == transferId {
-                statusMessage = "对方已取消传书。"
+                statusMessage = String(localized: "对方已取消传书。")
                 cleanupTransferState()
             }
 
         case let .completed(transferId):
-            finalizeReceivedBook(transferId: transferId, from: peer)
+            guard var recv = activeReceivingMeta, recv.offer.id == transferId else { return }
+            recv.gate.markCompletedSignal()
+            activeReceivingMeta = recv
+            tryFinalizeReceivedBookIfReady()
         }
     }
 
-    private func finalizeReceivedBook(transferId: String, from peer: MCPeerID) {
-        guard let recv = activeReceivingMeta, recv.offer.id == transferId, let library else {
+    /// 消除 `.completed` 控制消息与最后到达资源回调之间的竞态：
+    /// 必须同时收到 `.completed` 信号且全部预期文件已落地 `stagingDir` 后，才合并落盘。
+    private func tryFinalizeReceivedBookIfReady() {
+        guard var recv = activeReceivingMeta,
+              let library,
+              recv.gate.consumeFinalizeTriggerIfReady() else {
             return
         }
-        let destDir = library.bookDirectory(for: recv.offer.bookId)
-        do {
-            try BookPackageArchiver.mergeDirectory(from: recv.stagingDir, to: destDir)
-            library.reload()
-            if let updated = library.books.first(where: { $0.bookId == recv.offer.bookId }) {
-                player?.refreshBook(updated)
+
+        activeReceivingMeta = recv
+        let stagingDir = recv.stagingDir
+        let bookId = recv.offer.bookId
+        let bookTitle = recv.offer.bookTitle
+        let destDir = library.bookDirectory(for: bookId)
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                guard YuTingPathSafety.isValidBookId(bookId),
+                      YuTingPathSafety.isDescendant(destDir, ofRoot: library.rootDirectory) else {
+                    throw BookPackageError.unsafeRelativePath(bookId)
+                }
+                try await Task.detached(priority: .userInitiated) {
+                    try BookPackageArchiver.mergeDirectory(from: stagingDir, to: destDir, moveFromStaging: true)
+                }.value
+                try? FileManager.default.removeItem(at: stagingDir)
+                library.reloadBook(bookId)
+                if let updated = library.books.first(where: { $0.bookId == bookId }) {
+                    player?.refreshBook(updated)
+                }
+                self.statusMessage = String(localized: "已成功接收并离线保存《\(bookTitle)》！")
+            } catch {
+                try? FileManager.default.removeItem(at: stagingDir)
+                self.errorMessage = String(localized: "保存接收书籍失败：\(error.localizedDescription)")
             }
-            statusMessage = "已成功接收并离线保存《\(recv.offer.bookTitle)》！"
-        } catch {
-            errorMessage = "保存接收书籍失败：\(error.localizedDescription)"
+            self.cleanupTransferState()
         }
-        cleanupTransferState()
     }
 
     private func cleanupTransferState() {
+        activeSendProgress?.cancel()
+        activeSendProgress = nil
         progressObservation?.invalidate()
         progressObservation = nil
         pendingOutbound = nil
+        activePeerID = nil
         if let staging = activeReceivingMeta?.stagingDir {
             try? FileManager.default.removeItem(at: staging)
         }
         activeReceivingMeta = nil
         activeTransfer = nil
+        transferProgress.reset()
         UIApplication.shared.isIdleTimerDisabled = false
     }
 }
@@ -469,14 +566,15 @@ extension P2PTransferService: MCSessionDelegate {
             self.connectedPeers = connected
             switch state {
             case .connected:
-                self.statusMessage = "已与「\(peerID.displayName)」建立点对点连接"
+                self.statusMessage = String(localized: "已与「\(peerID.displayName)」建立点对点连接")
             case .notConnected:
-                if self.activeTransfer != nil && !connected.contains(peerID) {
-                    self.errorMessage = "与「\(peerID.displayName)」的连接已断开。"
+                // 仅当断开的 peer 正是当前传输对端时中止传输，不受无关设备断连影响
+                if self.activeTransfer != nil && self.activePeerID == peerID && !connected.contains(peerID) {
+                    self.errorMessage = String(localized: "与「\(peerID.displayName)」的连接已断开。")
                     self.cleanupTransferState()
                 }
             case .connecting:
-                self.statusMessage = "正在连接「\(peerID.displayName)」..."
+                self.statusMessage = String(localized: "正在连接「\(peerID.displayName)」...")
             @unknown default:
                 break
             }
@@ -504,13 +602,16 @@ extension P2PTransferService: MCSessionDelegate {
             guard let self,
                   let recv = self.activeReceivingMeta,
                   recv.offer.id == transferId else { return }
-            self.activeTransfer?.currentFileName = (relPath as NSString).lastPathComponent
-            let fileBytes = recv.offer.files.first(where: { $0.relativePath == relPath })?.bytes ?? 0
+            self.transferProgress.currentFileName = (relPath as NSString).lastPathComponent
+            let fileBytes = recv.fileSizeByPath[relPath] ?? 0
             let baseBytes = recv.finishedFileBytes
 
             self.progressObservation?.invalidate()
+            let throttle = KVOProgressThrottle()
             self.progressObservation = progress.observe(\.fractionCompleted, options: [.new]) { [weak self] prog, _ in
-                let done = baseBytes + Int64(Double(fileBytes) * prog.fractionCompleted)
+                let fraction = prog.fractionCompleted
+                guard throttle.shouldEmit(fractionCompleted: fraction) else { return }
+                let done = baseBytes + Int64(Double(fileBytes) * fraction)
                 Task { @MainActor [weak self] in
                     self?.updateTransferProgress(totalCompletedBytes: done)
                 }
@@ -532,10 +633,14 @@ extension P2PTransferService: MCSessionDelegate {
 
         // 同步移动临时文件，避免回调返回后系统清理临时目录
         var tempSavedURL: URL?
+        var moveError: Error?
         if error == nil, let localURL, BookPackageArchiver.isSafeRelativePath(relPath) {
             let safeTmp = FileManager.default.temporaryDirectory.appendingPathComponent("yt_recv_\(UUID().uuidString)")
-            if (try? FileManager.default.moveItem(at: localURL, to: safeTmp)) != nil {
+            do {
+                try FileManager.default.moveItem(at: localURL, to: safeTmp)
                 tempSavedURL = safeTmp
+            } catch {
+                moveError = error
             }
         }
 
@@ -547,8 +652,8 @@ extension P2PTransferService: MCSessionDelegate {
                 return
             }
 
-            if let error {
-                self.errorMessage = "接收文件失败：\(error.localizedDescription)"
+            if let err = error ?? moveError {
+                self.errorMessage = String(localized: "接收文件失败：\(err.localizedDescription)")
                 if let tempSavedURL { try? FileManager.default.removeItem(at: tempSavedURL) }
                 self.cleanupTransferState()
                 return
@@ -557,16 +662,24 @@ extension P2PTransferService: MCSessionDelegate {
             if let tempSavedURL {
                 let target = recv.stagingDir.appendingPathComponent(relPath)
                 let fm = FileManager.default
-                try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                if fm.fileExists(atPath: target.path) { try? fm.removeItem(at: target) }
-                try? fm.moveItem(at: tempSavedURL, to: target)
+                do {
+                    try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: target.path) { try fm.removeItem(at: target) }
+                    try fm.moveItem(at: tempSavedURL, to: target)
+                } catch {
+                    try? fm.removeItem(at: tempSavedURL)
+                    self.errorMessage = String(localized: "写入接收文件失败：\(error.localizedDescription)")
+                    self.cleanupTransferState()
+                    return
+                }
 
-                let fileBytes = recv.offer.files.first(where: { $0.relativePath == relPath })?.bytes ?? 0
+                let fileBytes = recv.fileSizeByPath[relPath] ?? 0
                 recv.finishedFileBytes += fileBytes
-                recv.finishedFileCount += 1
+                recv.gate.markFileFinished(relativePath: relPath)
                 self.activeReceivingMeta = recv
-                self.activeTransfer?.completedFiles = recv.finishedFileCount
-                self.activeTransfer?.completedBytes = recv.finishedFileBytes
+                self.transferProgress.completedFiles = recv.gate.finishedFiles.count
+                self.transferProgress.completedBytes = min(self.transferProgress.totalBytes, recv.finishedFileBytes)
+                self.tryFinalizeReceivedBookIfReady()
             }
         }
     }
@@ -597,7 +710,7 @@ extension P2PTransferService: MCNearbyServiceAdvertiserDelegate {
 
     nonisolated func advertiser(_ advertiser: MCNearbyServiceAdvertiser, didNotStartAdvertisingPeer error: Error) {
         Task { @MainActor [weak self] in
-            self?.errorMessage = "无法开启附近设备广播（请检查本地网络权限）：\(error.localizedDescription)"
+            self?.errorMessage = String(localized: "无法开启附近设备广播（请检查本地网络权限）：\(error.localizedDescription)")
         }
     }
 }
@@ -620,7 +733,7 @@ extension P2PTransferService: MCNearbyServiceBrowserDelegate {
 
     nonisolated func browser(_ browser: MCNearbyServiceBrowser, didNotStartBrowsingForPeers error: Error) {
         Task { @MainActor [weak self] in
-            self?.errorMessage = "搜索附近设备失败：\(error.localizedDescription)"
+            self?.errorMessage = String(localized: "搜索附近设备失败：\(error.localizedDescription)")
         }
     }
 }

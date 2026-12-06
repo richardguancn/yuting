@@ -12,10 +12,10 @@ enum HighlightColor: String, CaseIterable, Codable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .coral: return "珊瑚橙"
-        case .amber: return "琥珀黄"
-        case .teal: return "深海青"
-        case .sage: return "薄荷绿"
+        case .coral: return String(localized: "珊瑚橙")
+        case .amber: return String(localized: "琥珀黄")
+        case .teal: return String(localized: "深海青")
+        case .sage: return String(localized: "薄荷绿")
         }
     }
 
@@ -55,7 +55,7 @@ enum HighlightColor: String, CaseIterable, Codable, Identifiable, Sendable {
     }
 }
 
-struct BookHighlight: Codable, Identifiable, Equatable, Hashable, Sendable {
+struct BookHighlight: Codable, Identifiable, Equatable, Hashable, Sendable, IndexedHighlight {
     let id: UUID
     let bookId: String
     let bookTitle: String
@@ -78,30 +78,31 @@ struct BookHighlight: Codable, Identifiable, Equatable, Hashable, Sendable {
 final class HighlightStore: ObservableObject {
     @Published private(set) var highlights: [BookHighlight] = []
 
-    private let fileURL: URL
+    private var index = HighlightLookupIndex<BookHighlight>()
+    private let fileStore = JSONFileStore<[BookHighlight]>(fileName: "highlights.json", debounceSeconds: 0.2)
 
     init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dataDir = docs.appendingPathComponent("YuTingData", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        self.fileURL = dataDir.appendingPathComponent("highlights.json")
-        load()
+        if let decoded = fileStore.loadSync() {
+            let sorted = decoded.sorted { $0.createdAt > $1.createdAt }
+            self.highlights = sorted
+            self.index.rebuild(from: sorted)
+        }
     }
 
     func highlights(for bookId: String) -> [BookHighlight] {
-        highlights.filter { $0.bookId == bookId }
+        index.query(bookId: bookId)
+    }
+
+    func highlights(bookId: String, chapterId: String) -> [BookHighlight] {
+        index.query(bookId: bookId, chapterId: chapterId)
     }
 
     func highlights(bookId: String, chapterId: String, paragraphId: String) -> [BookHighlight] {
-        highlights.filter {
-            $0.bookId == bookId && $0.chapterId == chapterId && $0.paragraphId == paragraphId
-        }
+        index.query(bookId: bookId, chapterId: chapterId, paragraphId: paragraphId)
     }
 
     func highlightCount(for bookId: String) -> Int {
-        highlights.reduce(into: 0) { count, item in
-            if item.bookId == bookId { count += 1 }
-        }
+        index.query(bookId: bookId).count
     }
 
     @discardableResult
@@ -118,17 +119,17 @@ final class HighlightStore: ObservableObject {
         audioStartMs: Int
     ) -> BookHighlight {
         let now = Date()
+        let normalizedRange = NormalizedHighlightRange(start: charStart, end: charEnd)
         let cleanedNote = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedNote = (cleanedNote?.isEmpty == false) ? cleanedNote : nil
 
-        // 若同一段落、同一字符范围已存在划线，直接更新颜色与备注避免重复
-        if let existingIdx = highlights.firstIndex(where: {
-            $0.bookId == book.bookId
-                && $0.chapterId == chapter.id
-                && $0.paragraphId == paragraphId
-                && $0.charStart == charStart
-                && $0.charEnd == charEnd
-        }) {
+        if let existing = index.containsDuplicate(
+            bookId: book.bookId,
+            chapterId: chapter.id,
+            paragraphId: paragraphId,
+            start: normalizedRange.charStart,
+            end: normalizedRange.charEnd
+        ), let existingIdx = highlights.firstIndex(where: { $0.id == existing.id }) {
             var updated = highlights[existingIdx]
             updated.color = color
             if let normalizedNote {
@@ -136,7 +137,8 @@ final class HighlightStore: ObservableObject {
             }
             updated.updatedAt = now
             highlights[existingIdx] = updated
-            save()
+            index.rebuild(from: highlights)
+            fileStore.scheduleSave(highlights)
             return updated
         }
 
@@ -149,8 +151,8 @@ final class HighlightStore: ObservableObject {
             chapterTitle: chapter.title,
             paragraphId: paragraphId,
             sentenceId: sentenceId,
-            charStart: max(0, charStart),
-            charEnd: max(charStart + 1, charEnd),
+            charStart: normalizedRange.charStart,
+            charEnd: normalizedRange.charEnd,
             quoteText: quoteText,
             note: normalizedNote,
             color: color,
@@ -159,7 +161,8 @@ final class HighlightStore: ObservableObject {
             updatedAt: now
         )
         highlights.insert(item, at: 0)
-        save()
+        index.insert(item)
+        fileStore.scheduleSave(highlights)
         return item
     }
 
@@ -167,7 +170,8 @@ final class HighlightStore: ObservableObject {
         guard let idx = highlights.firstIndex(where: { $0.id == id }) else { return }
         highlights[idx].color = color
         highlights[idx].updatedAt = Date()
-        save()
+        index.rebuild(from: highlights)
+        fileStore.scheduleSave(highlights)
     }
 
     func updateNote(id: UUID, note: String?) {
@@ -175,36 +179,20 @@ final class HighlightStore: ObservableObject {
         let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
         highlights[idx].note = (trimmed?.isEmpty == false) ? trimmed : nil
         highlights[idx].updatedAt = Date()
-        save()
+        index.rebuild(from: highlights)
+        fileStore.scheduleSave(highlights)
     }
 
     func delete(id: UUID) {
         let oldCount = highlights.count
         highlights.removeAll { $0.id == id }
         if highlights.count != oldCount {
-            save()
+            index.rebuild(from: highlights)
+            fileStore.scheduleSave(highlights)
         }
     }
 
-    private func load() {
-        guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL) else {
-            highlights = []
-            return
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([BookHighlight].self, from: data) {
-            highlights = decoded.sorted { $0.createdAt > $1.createdAt }
-        }
-    }
-
-    private func save() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
-        if let data = try? encoder.encode(highlights) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+    func flush() {
+        fileStore.flushSync(highlights)
     }
 }

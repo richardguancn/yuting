@@ -1,6 +1,45 @@
 import AVFoundation
 import Foundation
 
+/// 统一串行配置全局 `AVAudioSession`，防止主播放器与单字语音合成竞争并永久残留 `.duckOthers`。
+final class AudioSessionCoordinator: @unchecked Sendable {
+    static let shared = AudioSessionCoordinator()
+
+    enum Mode: Equatable {
+        case playback
+        case speechDucking
+    }
+
+    private let queue = DispatchQueue(label: "com.gdy.yuting.audioSession", qos: .userInitiated)
+    private var currentMode: Mode?
+
+    private init() {}
+
+    func ensureMode(_ target: Mode, force: Bool = false, completion: (@MainActor () -> Void)? = nil) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if force || self.currentMode != target {
+                do {
+                    let session = AVAudioSession.sharedInstance()
+                    let options: AVAudioSession.CategoryOptions = (target == .speechDucking) ? [.duckOthers] : []
+                    try session.setCategory(.playback, mode: .spokenAudio, options: options)
+                    try session.setActive(true)
+                    self.currentMode = target
+                } catch {
+                    // 模拟器或无音频硬件环境容错
+                }
+            }
+            if let completion {
+                Task { @MainActor in completion() }
+            }
+        }
+    }
+
+    func restorePlaybackAfterSpeech() {
+        ensureMode(.playback, force: true)
+    }
+}
+
 /// 认字卡与生字本专用离线单字慢速朗读服务（使用系统中文语音合成，不干扰主播放器音频进度）。
 @MainActor
 final class CharacterSpeechService: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
@@ -10,8 +49,6 @@ final class CharacterSpeechService: NSObject, ObservableObject, AVSpeechSynthesi
 
     private let synthesizer = AVSpeechSynthesizer()
     private let voice = AVSpeechSynthesisVoice(language: "zh-CN")
-    private let audioSessionQueue = DispatchQueue(label: "com.gdy.yuting.speechAudioSession", qos: .userInitiated)
-    private var isAudioSessionConfigured = false
     private var speakGeneration: Int = 0
 
     private override init() {
@@ -30,7 +67,7 @@ final class CharacterSpeechService: NSObject, ObservableObject, AVSpeechSynthesi
             synthesizer.stopSpeaking(at: .immediate)
         }
 
-        configureAudioSessionIfNeeded { [weak self] in
+        AudioSessionCoordinator.shared.ensureMode(.speechDucking) { [weak self] in
             guard let self, self.speakGeneration == activeGen else { return }
             let utterance = AVSpeechUtterance(string: trimmed)
             utterance.voice = self.voice
@@ -46,35 +83,23 @@ final class CharacterSpeechService: NSObject, ObservableObject, AVSpeechSynthesi
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        isSpeaking = false
-    }
-
-    private func configureAudioSessionIfNeeded(completion: @escaping @MainActor () -> Void) {
-        if isAudioSessionConfigured {
-            completion()
-            return
-        }
-        audioSessionQueue.async { [weak self] in
-            let session = AVAudioSession.sharedInstance()
-            try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try? session.setActive(true)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isAudioSessionConfigured = true
-                completion()
-            }
+        if isSpeaking {
+            isSpeaking = false
+            AudioSessionCoordinator.shared.restorePlaybackAfterSpeech()
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
             self?.isSpeaking = false
+            AudioSessionCoordinator.shared.restorePlaybackAfterSpeech()
         }
     }
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor [weak self] in
             self?.isSpeaking = false
+            AudioSessionCoordinator.shared.restorePlaybackAfterSpeech()
         }
     }
 }

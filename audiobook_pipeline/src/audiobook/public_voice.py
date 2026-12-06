@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 import numpy as np
 import soundfile as sf
 
+from .i18n import emit_event, t
 from .intro_generator import _clean_author_name
 from .voice_clone import find_clean_speech_window, prepare_reference_audio
 
@@ -34,7 +35,7 @@ def _api_json(endpoint: str, **params) -> dict:
     with urlopen(Request(url, headers={"User-Agent": _USER_AGENT}), timeout=6) as response:
         data = json.load(response)
     if "error" in data:
-        raise OSError("维基查询未成功")
+        raise OSError(t("public_voice.wiki_error"))
     return data
 
 
@@ -117,9 +118,9 @@ def _download_recording(url: str, destination: Path) -> None:
     with urlopen(request, timeout=6) as response, destination.open("wb") as output:
         final_url = urlsplit(response.geturl())
         if final_url.scheme != "https" or final_url.netloc not in {"commons.wikimedia.org", "upload.wikimedia.org"}:
-            raise OSError("录音跳转到无法确认的来源")
+            raise OSError(t("public_voice.untrusted_redirect"))
         if response.headers.get_content_type() == "text/html":
-            raise OSError("公开链接返回网页，未提供录音文件")
+            raise OSError(t("public_voice.html_instead_of_audio"))
         remaining = _MAX_DOWNLOAD_BYTES
         while remaining > 0 and time.monotonic() < deadline:
             try:
@@ -154,7 +155,7 @@ def find_public_author_voice(book_dir: Path, author: str, sources: list[str] | N
         saved = json.loads(index.read_text(encoding="utf-8"))
         cached_audio = saved.get("file", "")
         if re.fullmatch(r"author_[a-f0-9]{16}\.wav", cached_audio) and _usable_sample(cache / cached_audio):
-            print(f"使用已保存的作者公开原声：{saved['source']}", flush=True)
+            print(t("public_voice.using_cached", source=saved["source"]), flush=True)
             return cache / cached_audio
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
         pass
@@ -167,12 +168,12 @@ def find_public_author_voice(book_dir: Path, author: str, sources: list[str] | N
         except (OSError, ValueError):
             sources = []
 
-    print(f"正在核对作者公开原声：{author}", flush=True)
+    print(t("public_voice.checking", author=author), flush=True)
     try:
         entity = _author_entity(author, sources)
         recordings = _commons_recordings(entity) if entity else []
     except (OSError, ValueError) as exc:
-        print(f"公开原声查询暂不可用：{exc}", flush=True)
+        print(t("public_voice.lookup_unavailable", exc=exc), flush=True)
         return None
 
     for filename in recordings:
@@ -196,7 +197,7 @@ def find_public_author_voice(book_dir: Path, author: str, sources: list[str] | N
                     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
                         continue
                 else:
-                    print(f"公开录音暂不可用：{source}", flush=True)
+                    print(t("public_voice.recording_unusable", source=source), flush=True)
                     continue
 
                 digest = hashlib.sha256(sample.read_bytes()).hexdigest()[:16]
@@ -205,9 +206,10 @@ def find_public_author_voice(book_dir: Path, author: str, sources: list[str] | N
                 record = staging / "source.json"
                 record.write_text(json.dumps({"file": result.name, "source": source}), encoding="utf-8")
                 record.replace(index)
-                print(f"使用作者公开原声：{source}", flush=True)
+                emit_event("library_changed")
+                print(t("public_voice.using_fetched", source=source), flush=True)
                 return result
         except OSError as exc:
-            print(f"无法保存公开原声：{exc}", flush=True)
+            print(t("public_voice.save_failed", exc=exc), flush=True)
             return None
     return None

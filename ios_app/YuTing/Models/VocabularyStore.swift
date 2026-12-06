@@ -19,14 +19,15 @@ struct SavedCharacter: Codable, Identifiable, Equatable, Hashable, Sendable {
 final class VocabularyStore: ObservableObject {
     @Published private(set) var items: [SavedCharacter] = []
 
-    private let fileURL: URL
+    private let fileStore = JSONFileStore<[SavedCharacter]>(fileName: "vocabulary.json", debounceSeconds: 0.2)
+    private var lookupByKey: [String: SavedCharacter] = [:]
 
     init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-        let dataDir = docs.appendingPathComponent("YuTingData", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true)
-        self.fileURL = dataDir.appendingPathComponent("vocabulary.json")
-        load()
+        if let decoded = fileStore.loadSync() {
+            let sorted = decoded.sorted { $0.createdAt > $1.createdAt }
+            self.items = sorted
+            rebuildIndex()
+        }
     }
 
     var unmasteredCount: Int {
@@ -36,11 +37,11 @@ final class VocabularyStore: ObservableObject {
     }
 
     func contains(character: String, pinyin: String) -> Bool {
-        item(character: character, pinyin: pinyin) != nil
+        lookupByKey[Self.makeKey(character: character, pinyin: pinyin)] != nil
     }
 
     func item(character: String, pinyin: String) -> SavedCharacter? {
-        items.first { $0.character == character && $0.pinyin == pinyin }
+        lookupByKey[Self.makeKey(character: character, pinyin: pinyin)]
     }
 
     @discardableResult
@@ -54,9 +55,11 @@ final class VocabularyStore: ObservableObject {
         chapterId: String,
         audioStartMs: Int
     ) -> Bool {
-        if let idx = items.firstIndex(where: { $0.character == character && $0.pinyin == pinyin }) {
-            items.remove(at: idx)
-            save()
+        let key = Self.makeKey(character: character, pinyin: pinyin)
+        if let existing = lookupByKey[key] {
+            items.removeAll { $0.id == existing.id }
+            lookupByKey.removeValue(forKey: key)
+            fileStore.scheduleSave(items)
             return false
         }
 
@@ -76,7 +79,8 @@ final class VocabularyStore: ObservableObject {
             updatedAt: now
         )
         items.insert(entry, at: 0)
-        save()
+        lookupByKey[key] = entry
+        fileStore.scheduleSave(items)
         return true
     }
 
@@ -84,29 +88,30 @@ final class VocabularyStore: ObservableObject {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         items[idx].isMastered.toggle()
         items[idx].updatedAt = Date()
-        save()
+        lookupByKey[Self.makeKey(character: items[idx].character, pinyin: items[idx].pinyin)] = items[idx]
+        fileStore.scheduleSave(items)
     }
 
     func delete(id: UUID) {
-        items.removeAll { $0.id == id }
-        save()
-    }
-
-    private func load() {
-        guard let data = try? Data(contentsOf: fileURL) else { return }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        if let decoded = try? decoder.decode([SavedCharacter].self, from: data) {
-            self.items = decoded.sorted { $0.createdAt > $1.createdAt }
+        if let removed = items.first(where: { $0.id == id }) {
+            items.removeAll { $0.id == id }
+            lookupByKey.removeValue(forKey: Self.makeKey(character: removed.character, pinyin: removed.pinyin))
+            fileStore.scheduleSave(items)
         }
     }
 
-    private func save() {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted]
-        if let data = try? encoder.encode(items) {
-            try? data.write(to: fileURL, options: .atomic)
+    func flush() {
+        fileStore.flushSync(items)
+    }
+
+    private func rebuildIndex() {
+        lookupByKey.removeAll(keepingCapacity: true)
+        for item in items {
+            lookupByKey[Self.makeKey(character: item.character, pinyin: item.pinyin)] = item
         }
+    }
+
+    private static func makeKey(character: String, pinyin: String) -> String {
+        "\(character)\u{001F}\(pinyin)"
     }
 }

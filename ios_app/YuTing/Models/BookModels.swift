@@ -19,11 +19,11 @@ enum ChapterKind: String, Codable, Sendable {
 
     var badgeText: String {
         switch self {
-        case .authorIntro: return "作者"
-        case .overview: return "概览"
-        case .preface: return "序"
-        case .chapter: return "正文"
-        case .epilogue: return "后记"
+        case .authorIntro: return String(localized: "作者")
+        case .overview: return String(localized: "概览")
+        case .preface: return String(localized: "序")
+        case .chapter: return String(localized: "正文")
+        case .epilogue: return String(localized: "后记")
         }
     }
 }
@@ -58,13 +58,6 @@ struct VoiceProfile: Codable, Equatable, Sendable {
         case refLang = "ref_lang"
         case language
         case sampleRate = "sample_rate"
-    }
-
-    var displayLabel: String {
-        if mode == "voice_clone" {
-            return "作者原声克隆"
-        }
-        return speaker == "serena" ? "温和知性女声" : "沉稳学者男声"
     }
 }
 
@@ -115,7 +108,7 @@ struct BookManifest: Codable, Identifiable, Equatable, Sendable {
     let voiceLabel: String?
     var voiceVersions: [BookVoiceVersion]?
 
-    var originalVoiceLabel: String { voiceLabel ?? "原有录音" }
+    var originalVoiceLabel: String { voiceLabel ?? String(localized: "原有录音") }
 
     func chapters(forVoice voiceId: String) -> [ChapterMeta] {
         guard let version = voiceVersions?.first(where: { $0.id == voiceId }) else { return chapters }
@@ -167,7 +160,7 @@ struct ProsodyInfo: Codable, Equatable, Sendable {
     }
 }
 
-struct SentenceItem: Codable, Identifiable, Equatable, Sendable {
+struct SentenceItem: Codable, Identifiable, Equatable, Sendable, TimedSentence {
     let id: String
     let displayText: String
     let spokenText: String
@@ -234,36 +227,10 @@ struct ChapterAlignment: Codable, Equatable, Sendable {
         paragraphs.flatMap(\.sentences)
     }
 
-    /// O(log N) 二分查找当前毫秒位置命中的句子，保证边听边定位零卡顿。
+    /// O(log N) 二分查找当前毫秒位置命中的句子，保证边听边定位零卡顿与单调性。
     static func findActiveSentence(in sentences: [SentenceItem], atMs ms: Int) -> SentenceItem? {
-        guard !sentences.isEmpty else { return nil }
-        var low = 0
-        var high = sentences.count - 1
-        var candidateIndex: Int?
-
-        while low <= high {
-            let mid = (low + high) / 2
-            let item = sentences[mid]
-            if item.startMs <= ms {
-                candidateIndex = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-
-        guard let idx = candidateIndex else { return sentences.first }
-        let hit = sentences[idx]
-        if ms <= hit.endMs + 380 {
-            return hit
-        }
-        if idx + 1 < sentences.count {
-            let next = sentences[idx + 1]
-            if ms >= next.startMs - 120 {
-                return next
-            }
-        }
-        return hit
+        guard let idx = YuTingTimeline.findActiveSentenceIndex(in: sentences, atMs: ms) else { return nil }
+        return sentences[idx]
     }
 }
 
@@ -344,33 +311,18 @@ struct RemoteBookDTO: Codable, Identifiable, Sendable {
 
 enum TimeFormatter {
     static func string(fromSeconds totalSeconds: Int) -> String {
-        let clamped = max(0, totalSeconds)
-        let hours = clamped / 3600
-        let minutes = (clamped % 3600) / 60
-        let seconds = clamped % 60
-        if hours > 0 {
-            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
-        }
-        return String(format: "%02d:%02d", minutes, seconds)
+        YuTingFormatters.timeString(fromSeconds: totalSeconds)
     }
 
     static func string(fromMs ms: Int) -> String {
-        string(fromSeconds: max(0, ms) / 1000)
+        YuTingFormatters.timeString(fromMs: ms)
     }
 
     static func durationSummary(ms: Int) -> String {
-        let mins = max(1, ms / 60000)
-        if mins >= 60 {
-            return "\(mins / 60)小时\(mins % 60)分"
-        }
-        return "\(mins)分钟"
+        YuTingFormatters.durationSummary(ms: ms)
     }
 
     static func fileSizeSummary(bytes: Int) -> String {
-        let mb = Double(bytes) / (1024.0 * 1024.0)
-        if mb >= 1024 {
-            return String(format: "%.1f GB", mb / 1024.0)
-        }
-        return String(format: "%.1f MB", max(0.1, mb))
+        YuTingFormatters.fileSizeSummary(bytes: bytes)
     }
 }

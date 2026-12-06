@@ -10,6 +10,7 @@ from typing import Optional
 
 from .audio_packager import write_json_atomically
 from .epub_parser import parse_epub
+from .i18n import t
 from .pdf_parser import parse_pdf
 from .intro_builder import load_intro_chapters
 from .polyphone import audit_book_polyphones
@@ -211,9 +212,9 @@ def parse_book_to_alignments(
     elif epub_path.suffix.lower() == ".epub":
         title, author, cover_filename, chapters = parse_epub(epub_path, book_dir / "cover.jpeg", book_dir, native_helper)
     else:
-        raise ValueError("请选择 EPUB 或 PDF 文件。")
+        raise ValueError(t("pipeline.invalid_source_type"))
     if not chapters:
-        raise ValueError("未找到可导入的正文或插图。")
+        raise ValueError(t("pipeline.no_content_found"))
     intro_chapters = load_intro_chapters(scripts_dir)
 
     all_parsed: list[ParsedChapter] = []
@@ -268,7 +269,7 @@ def parse_book_to_alignments(
 def restore_epub_illustrations(source: Path, book_dir: Path, native_helper: Path | None = None) -> int:
     manifest = json.loads((book_dir / "book.json").read_text(encoding="utf-8"))
     if source.suffix.lower() != ".epub" or Path(manifest.get("source_file", "")).resolve() != source.resolve():
-        raise ValueError("请选择这本书原先导入的 EPUB 文件。")
+        raise ValueError(t("pipeline.wrong_epub_source"))
     _, _, _, chapters = parse_epub(source, book_dir=book_dir, native_helper=native_helper)
     existing = {chapter["id"]: chapter for chapter in manifest["chapters"]}
     count = 0
@@ -305,7 +306,7 @@ def sync_intro_chapters(book_dir: Path) -> dict:
     """将 scripts/author_intro.json 与 book_overview.json 同步合并到现有 book.json 与 alignments/，不动正文章节。"""
     manifest_path = book_dir / "book.json"
     if not manifest_path.exists():
-        raise FileNotFoundError(f"未找到 {manifest_path}")
+        raise FileNotFoundError(t("pipeline.missing_manifest", path=manifest_path))
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     scripts_dir = book_dir / "scripts"
@@ -358,14 +359,14 @@ def verify_book_package(book_dir: Path, require_audio: bool = True) -> list[str]
     errors: list[str] = []
     manifest_path = book_dir / "book.json"
     if not manifest_path.exists():
-        return [f"缺少 {manifest_path}"]
+        return [t("verify.missing_manifest", path=manifest_path)]
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     for ch in manifest.get("chapters", []):
         cid = ch["id"]
         align_path = book_dir / ch["alignment_file"]
         if not align_path.exists():
-            errors.append(f"[{cid}] 缺少对齐文件 {align_path}")
+            errors.append(t("verify.missing_alignment", cid=cid, path=align_path))
             continue
 
         align = json.loads(align_path.read_text(encoding="utf-8"))
@@ -373,23 +374,22 @@ def verify_book_package(book_dir: Path, require_audio: bool = True) -> list[str]
         for p in align.get("paragraphs", []):
             image = p.get("image_file")
             if image and (not re.fullmatch(r"images/[a-f0-9]{64}\.[a-z0-9]+", image) or not (book_dir / image).is_file()):
-                errors.append(f"[{cid}/{p['id']}] 缺少或无法读取插图 {image}")
+                errors.append(t("verify.missing_image", cid=cid, pid=p["id"], image=image))
             p_text = p["display_text"]
             for s in p.get("sentences", []):
                 cs, ce = s["char_start"], s["char_end"]
                 if p_text[cs:ce] != s["display_text"]:
                     errors.append(
-                        f"[{cid}/{s['id']}] char_start/end 偏移不匹配: "
-                        f"{p_text[cs:ce]!r} != {s['display_text']!r}"
+                        t("verify.offset_mismatch", cid=cid, sid=s["id"], actual=repr(p_text[cs:ce]), expected=repr(s["display_text"]))
                     )
                 if "[" in s["spoken_text"] and "]" in s["spoken_text"]:
-                    errors.append(f"[{cid}/{s['id']}] spoken_text 疑似残留脚注符号: {s['spoken_text']}")
+                    errors.append(t("verify.footnote_leftover", cid=cid, sid=s["id"], spoken=s["spoken_text"]))
                 if require_audio and ch.get("duration_ms", 0) > 0:
                     st, ed = s["start_ms"], s["end_ms"]
                     if not (st < ed):
-                        errors.append(f"[{cid}/{s['id']}] 非法时间区间 start={st}, end={ed}")
+                        errors.append(t("verify.invalid_interval", cid=cid, sid=s["id"], start=st, end=ed))
                     if st < prev_end:
-                        errors.append(f"[{cid}/{s['id']}] 时间重叠 prev_end={prev_end} > start={st}")
+                        errors.append(t("verify.time_overlap", cid=cid, sid=s["id"], prev_end=prev_end, start=st))
                     prev_end = ed
 
         audio_path = book_dir / ch["audio_file"]
@@ -397,10 +397,8 @@ def verify_book_package(book_dir: Path, require_audio: bool = True) -> list[str]
             real_ms = probe_audio_duration_ms(audio_path)
             decl_ms = int(align.get("duration_ms", 0))
             if abs(real_ms - decl_ms) > 200:
-                errors.append(
-                    f"[{cid}] ffprobe 时长({real_ms}ms) 与 alignment({decl_ms}ms) 偏差超过 200ms"
-                )
+                errors.append(t("verify.duration_drift", cid=cid, real_ms=real_ms, decl_ms=decl_ms))
         elif require_audio and ch.get("duration_ms", 0) > 0:
-            errors.append(f"[{cid}] 缺少音频文件 {audio_path}")
+            errors.append(t("verify.missing_audio", cid=cid, path=audio_path))
 
     return errors

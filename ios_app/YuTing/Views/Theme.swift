@@ -9,3 +9,13 @@ enum BrandPalette {
     static let coverRadius: CGFloat = 10
     static let pagePadding: CGFloat = 20
 }
+
+struct PressScaleButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.96
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .animation(.spring(response: 0.24, dampingFraction: 0.72), value: configuration.isPressed)
+    }
+}

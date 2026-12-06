@@ -11,21 +11,15 @@ struct MiniPlayerBar: View {
                 MiniPlayerProgressLine(progress: player.progress)
 
                 HStack(spacing: 12) {
-                    if let uiImg = library.coverImage(for: book) {
-                        Image(uiImage: uiImg)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 38, height: 50)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
-                    } else {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(BrandPalette.oceanTeal.opacity(0.15))
-                            .frame(width: 38, height: 50)
-                            .overlay {
-                                Image(systemName: "book.closed.fill")
-                                    .foregroundStyle(BrandPalette.oceanTeal)
-                            }
-                    }
+                    BookCoverThumbnailView(
+                        book: book,
+                        library: library,
+                        width: 38,
+                        height: 50,
+                        cornerRadius: 6,
+                        placeholderIconSize: 16,
+                        placeholderOpacity: 0.15
+                    )
 
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 5) {
@@ -51,17 +45,9 @@ struct MiniPlayerBar: View {
 
                     Spacer()
 
-                    Button {
+                    PlayPauseCircleButton(isPlaying: player.isPlaying, size: 38, iconFont: .title3) {
                         player.togglePlayPause()
-                    } label: {
-                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white)
-                            .frame(width: 38, height: 38)
-                            .background(BrandPalette.clownfishOrange, in: Circle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
@@ -92,6 +78,7 @@ private struct MiniPlayerProgressLine: View {
                     Rectangle()
                         .fill(BrandPalette.clownfishOrange)
                         .frame(width: geo.size.width * min(1, max(0, ratio)))
+                        .animation(.linear(duration: 0.2), value: ratio)
                 }
         }
         .frame(height: 2.5)

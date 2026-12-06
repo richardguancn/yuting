@@ -6,87 +6,62 @@ enum ShareCardStyle: String, CaseIterable, Identifiable {
     case oceanMist
     case inkNight
 
+    struct Palette {
+        let displayName: String
+        let gradientColors: [Color]
+        let primaryText: Color
+        let secondaryText: Color
+        let quoteAccent: Color
+        let dividerColor: Color
+        let borderColor: Color
+    }
+
     var id: String { rawValue }
 
-    var displayName: String {
-        switch self {
-        case .warmPaper: return "宣纸暖白"
-        case .oceanMist: return "雅致深海"
-        case .inkNight: return "深夜墨韵"
-        }
-    }
-
-    var backgroundGradient: LinearGradient {
+    var palette: Palette {
         switch self {
         case .warmPaper:
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.992, green: 0.980, blue: 0.955),
-                    Color(red: 0.968, green: 0.949, blue: 0.910)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+            return Palette(
+                displayName: String(localized: "宣纸暖白"),
+                gradientColors: [Color(red: 0.992, green: 0.980, blue: 0.955), Color(red: 0.968, green: 0.949, blue: 0.910)],
+                primaryText: Color(red: 0.14, green: 0.13, blue: 0.12),
+                secondaryText: Color(red: 0.45, green: 0.42, blue: 0.38),
+                quoteAccent: BrandPalette.clownfishOrange.opacity(0.32),
+                dividerColor: Color(red: 0.35, green: 0.28, blue: 0.20).opacity(0.11),
+                borderColor: Color(red: 0.45, green: 0.36, blue: 0.25).opacity(0.12)
             )
         case .oceanMist:
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.945, green: 0.972, blue: 0.980),
-                    Color(red: 0.898, green: 0.945, blue: 0.962)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+            return Palette(
+                displayName: String(localized: "雅致深海"),
+                gradientColors: [Color(red: 0.945, green: 0.972, blue: 0.980), Color(red: 0.898, green: 0.945, blue: 0.962)],
+                primaryText: Color(red: 0.07, green: 0.21, blue: 0.29),
+                secondaryText: Color(red: 0.28, green: 0.43, blue: 0.50),
+                quoteAccent: BrandPalette.oceanTeal.opacity(0.28),
+                dividerColor: BrandPalette.oceanTeal.opacity(0.14),
+                borderColor: BrandPalette.oceanTeal.opacity(0.16)
             )
         case .inkNight:
-            return LinearGradient(
-                colors: [
-                    Color(red: 0.11, green: 0.125, blue: 0.145),
-                    Color(red: 0.075, green: 0.085, blue: 0.105)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
+            return Palette(
+                displayName: String(localized: "深夜墨韵"),
+                gradientColors: [Color(red: 0.11, green: 0.125, blue: 0.145), Color(red: 0.075, green: 0.085, blue: 0.105)],
+                primaryText: Color(red: 0.92, green: 0.92, blue: 0.94),
+                secondaryText: Color(red: 0.62, green: 0.64, blue: 0.70),
+                quoteAccent: BrandPalette.clownfishOrange.opacity(0.45),
+                dividerColor: Color.white.opacity(0.12),
+                borderColor: Color.white.opacity(0.10)
             )
         }
     }
 
-    var primaryText: Color {
-        switch self {
-        case .warmPaper: return Color(red: 0.14, green: 0.13, blue: 0.12)
-        case .oceanMist: return Color(red: 0.07, green: 0.21, blue: 0.29)
-        case .inkNight: return Color(red: 0.92, green: 0.92, blue: 0.94)
-        }
+    var displayName: String { palette.displayName }
+    var backgroundGradient: LinearGradient {
+        LinearGradient(colors: palette.gradientColors, startPoint: .topLeading, endPoint: .bottomTrailing)
     }
-
-    var secondaryText: Color {
-        switch self {
-        case .warmPaper: return Color(red: 0.45, green: 0.42, blue: 0.38)
-        case .oceanMist: return Color(red: 0.28, green: 0.43, blue: 0.50)
-        case .inkNight: return Color(red: 0.62, green: 0.64, blue: 0.70)
-        }
-    }
-
-    var quoteAccent: Color {
-        switch self {
-        case .warmPaper: return BrandPalette.clownfishOrange.opacity(0.32)
-        case .oceanMist: return BrandPalette.oceanTeal.opacity(0.28)
-        case .inkNight: return BrandPalette.clownfishOrange.opacity(0.45)
-        }
-    }
-
-    var dividerColor: Color {
-        switch self {
-        case .warmPaper: return Color(red: 0.35, green: 0.28, blue: 0.20).opacity(0.11)
-        case .oceanMist: return BrandPalette.oceanTeal.opacity(0.14)
-        case .inkNight: return Color.white.opacity(0.12)
-        }
-    }
-
-    var borderColor: Color {
-        switch self {
-        case .warmPaper: return Color(red: 0.45, green: 0.36, blue: 0.25).opacity(0.12)
-        case .oceanMist: return BrandPalette.oceanTeal.opacity(0.16)
-        case .inkNight: return Color.white.opacity(0.10)
-        }
-    }
+    var primaryText: Color { palette.primaryText }
+    var secondaryText: Color { palette.secondaryText }
+    var quoteAccent: Color { palette.quoteAccent }
+    var dividerColor: Color { palette.dividerColor }
+    var borderColor: Color { palette.borderColor }
 }
 
 /// 预览与导出共用的书摘卡片排版。
@@ -238,6 +213,11 @@ struct HighlightShareCardView: View {
     }
 }
 
+private struct ShareActivityPayload: Identifiable {
+    let id = UUID()
+    let image: UIImage
+}
+
 struct HighlightShareSheet: View {
     let highlight: BookHighlight
     let coverImage: UIImage?
@@ -246,21 +226,23 @@ struct HighlightShareSheet: View {
     @State private var selectedStyle: ShareCardStyle = .warmPaper
     @State private var showCover = true
     @State private var showNote = true
-    @State private var renderedImage: UIImage?
-    @State private var showActivitySheet = false
+    @State private var shareActivityPayload: ShareActivityPayload?
     @State private var saveAlertMessage: String?
 
     var body: some View {
         AppNavigationView {
             VStack(spacing: 0) {
                 ScrollView {
+                    let previewScale = min(1.0, max(0.72, (UIScreen.main.bounds.width - 36) / HighlightShareCardView.width))
                     VStack(spacing: 20) {
                         cardView
+                            .scaleEffect(previewScale)
                             .shadow(color: .black.opacity(0.14), radius: 18, y: 8)
-                            .padding(.horizontal, 20)
+                            .padding(.horizontal, 16)
                             .padding(.top, 16)
                             .padding(.bottom, 8)
                     }
+                    .frame(maxWidth: .infinity)
                 }
                 .background(Color(uiColor: .systemGroupedBackground))
 
@@ -273,10 +255,8 @@ struct HighlightShareSheet: View {
                     Button("完成") { dismiss() }
                 }
             }
-            .sheet(isPresented: $showActivitySheet) {
-                if let img = renderedImage {
-                    ActivityShareSheet(items: [img])
-                }
+            .sheet(item: $shareActivityPayload) { payload in
+                ActivityShareSheet(items: [payload.image])
             }
             .alert("保存结果", isPresented: Binding(
                 get: { saveAlertMessage != nil },
@@ -362,8 +342,9 @@ struct HighlightShareSheet: View {
 
                 Button {
                     if let img = renderShareImage() {
-                        renderedImage = img
-                        showActivitySheet = true
+                        shareActivityPayload = ShareActivityPayload(image: img)
+                    } else {
+                        saveAlertMessage = String(localized: "图片渲染失败，请尝试精简正文后重试。")
                     }
                 } label: {
                     Label("分享给好友", systemImage: "square.and.arrow.up")
@@ -387,9 +368,13 @@ struct HighlightShareSheet: View {
 
     @MainActor
     private func renderShareImage() -> UIImage? {
+        // 估算内容高度；长书摘降档 2x 导出防止突破 Metal 最大纹理高度上限返回 nil
+        let estimatedLines = max(4, highlight.quoteText.count / 14 + (showNote ? (highlight.note?.count ?? 0) / 18 : 0))
+        let safeScale: CGFloat = estimatedLines > 45 ? 2.0 : 3.0
+
         if #available(iOS 16.0, *) {
             let renderer = ImageRenderer(content: cardView)
-            renderer.scale = 3.0
+            renderer.scale = safeScale
             renderer.isOpaque = false
             return renderer.uiImage
         }
@@ -406,7 +391,7 @@ struct HighlightShareSheet: View {
         view.backgroundColor = .clear
         view.layoutIfNeeded()
         let format = UIGraphicsImageRendererFormat()
-        format.scale = 3
+        format.scale = size.height * 3.0 > 6000 ? 2.0 : safeScale
         format.opaque = false
         return UIGraphicsImageRenderer(size: size, format: format).image { context in
             view.layer.render(in: context.cgContext)
@@ -416,26 +401,35 @@ struct HighlightShareSheet: View {
     @MainActor
     private func saveToPhotoAlbum() {
         guard let image = renderShareImage() else {
-            saveAlertMessage = "图片渲染失败，请重试。"
+            saveAlertMessage = String(localized: "图片渲染失败，请重试。")
             return
         }
-        PhotoAlbumSaver.shared.save(image) { error in
+        PhotoAlbumSaveOperation.save(image) { error in
             if let error {
-                saveAlertMessage = "保存失败：\(error.localizedDescription)\n请在系统设置中允许「鱼听」访问相册。"
+                saveAlertMessage = String(localized: "保存失败：\(error.localizedDescription)\n请在系统设置中允许「鱼听」访问相册。")
             } else {
-                saveAlertMessage = "书摘卡片已保存到相册。"
+                saveAlertMessage = String(localized: "书摘卡片已保存到相册。")
             }
         }
     }
 }
 
-private final class PhotoAlbumSaver: NSObject {
-    static let shared = PhotoAlbumSaver()
-    private var completion: ((Error?) -> Void)?
+/// 独立持有的单次相册保存回调桥接器（替代全局可变单例，杜绝并发保存回调互相覆盖）。
+private final class PhotoAlbumSaveOperation: NSObject {
+    private var completion: (@MainActor (Error?) -> Void)?
+    private var selfRetain: PhotoAlbumSaveOperation?
 
-    func save(_ image: UIImage, completion: @escaping (Error?) -> Void) {
-        self.completion = completion
-        UIImageWriteToSavedPhotosAlbum(image, self, #selector(didFinishSaving(_:didFinishSavingWithError:contextInfo:)), nil)
+    @MainActor
+    static func save(_ image: UIImage, completion: @escaping @MainActor (Error?) -> Void) {
+        let op = PhotoAlbumSaveOperation()
+        op.completion = completion
+        op.selfRetain = op
+        UIImageWriteToSavedPhotosAlbum(
+            image,
+            op,
+            #selector(didFinishSaving(_:didFinishSavingWithError:contextInfo:)),
+            nil
+        )
     }
 
     @objc private func didFinishSaving(
@@ -445,7 +439,10 @@ private final class PhotoAlbumSaver: NSObject {
     ) {
         let cb = completion
         completion = nil
-        cb?(error)
+        selfRetain = nil
+        Task { @MainActor in
+            cb?(error)
+        }
     }
 }
 

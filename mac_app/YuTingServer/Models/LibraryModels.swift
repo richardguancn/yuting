@@ -156,14 +156,31 @@ struct RequestLogEntry: Identifiable, Equatable, Sendable {
     let responseBytes: Int
 }
 
-enum PipelineTaskKind: String, Sendable {
-    case parse = "导入电子书"
-    case generateIntro = "生成导读"
-    case syncIntro = "同步导读"
-    case synthesize = "合成有声书"
-    case findAuthorVoice = "查找作者原声"
-    case sampleVoices = "生成音色样本"
-    case verify = "校验书库"
+struct TaskLogLine: Identifiable, Equatable, Sendable {
+    let id: UInt64
+    let text: String
+}
+
+enum PipelineTaskKind: Sendable {
+    case parse
+    case generateIntro
+    case syncIntro
+    case synthesize
+    case findAuthorVoice
+    case sampleVoices
+    case verify
+
+    var displayName: String {
+        switch self {
+        case .parse: return String(localized: "导入电子书")
+        case .generateIntro: return String(localized: "生成导读")
+        case .syncIntro: return String(localized: "同步导读")
+        case .synthesize: return String(localized: "合成有声书")
+        case .findAuthorVoice: return String(localized: "查找作者原声")
+        case .sampleVoices: return String(localized: "生成音色样本")
+        case .verify: return String(localized: "校验书库")
+        }
+    }
 }
 
 @MainActor
@@ -201,57 +218,89 @@ struct PipelineProgress: Equatable, Sendable {
 }
 
 enum Formatters {
-    private static let timeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm:ss"
-        return df
-    }()
-
     static func timestamp(_ date: Date) -> String {
-        timeFormatter.string(from: date)
+        YuTingFormatters.clockTimeString(from: date)
     }
 
     static func durationSummary(ms: Int) -> String {
-        guard ms > 0 else { return "0分钟" }
+        guard ms > 0 else { return String(localized: "0分钟") }
         let totalSecs = ms / 1000
-        let mins = totalSecs / 60
-        if mins >= 60 {
-            return "\(mins / 60)小时\(mins % 60)分"
+        if totalSecs < 60 {
+            return String(localized: "\(totalSecs)秒")
         }
-        if mins > 0 {
-            return "\(mins)分钟"
-        }
-        return "\(totalSecs)秒"
+        return YuTingFormatters.durationSummary(ms: ms)
     }
 
     static func chapterDuration(ms: Int) -> String {
-        guard ms > 0 else { return "未合成" }
-        let secs = ms / 1000
-        let h = secs / 3600
-        let m = (secs % 3600) / 60
-        let s = secs % 60
-        if h > 0 {
-            return String(format: "%d:%02d:%02d", h, m, s)
-        }
-        return String(format: "%02d:%02d", m, s)
+        guard ms > 0 else { return String(localized: "未合成") }
+        return YuTingFormatters.timeString(fromMs: ms)
     }
 
     static func fileSizeSummary(bytes: Int) -> String {
-        guard bytes > 0 else { return "0 MB" }
-        let mb = Double(bytes) / (1024.0 * 1024.0)
-        if mb >= 1024 {
-            return String(format: "%.1f GB", mb / 1024.0)
-        }
-        return String(format: "%.1f MB", max(0.1, mb))
+        YuTingFormatters.fileSizeSummary(bytes: bytes)
     }
 
     static func kindBadge(_ kind: String) -> String {
         switch kind {
-        case "author_intro": return "作者"
-        case "overview": return "概览"
-        case "preface": return "序"
-        case "epilogue": return "后记"
-        default: return "正文"
+        case "author_intro": return String(localized: "作者")
+        case "overview": return String(localized: "概览")
+        case "preface": return String(localized: "序")
+        case "epilogue": return String(localized: "后记")
+        default: return String(localized: "正文")
+        }
+    }
+}
+
+enum AppLanguage: String, CaseIterable, Identifiable {
+    case system
+    case zhHans = "zh-Hans"
+    case zhHant = "zh-Hant"
+    case en
+    case ja
+    case ko
+    case es
+    case fr
+    case de
+    case ptBR = "pt-BR"
+    case it
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system: return String(localized: "跟随系统")
+        case .zhHans: return "简体中文"
+        case .zhHant: return "繁體中文"
+        case .en: return "English"
+        case .ja: return "日本語"
+        case .ko: return "한국어"
+        case .es: return "Español"
+        case .fr: return "Français"
+        case .de: return "Deutsch"
+        case .ptBR: return "Português (Brasil)"
+        case .it: return "Italiano"
+        }
+    }
+
+    var resolvedLocale: Locale {
+        switch self {
+        case .system: return .autoupdatingCurrent
+        default: return Locale(identifier: rawValue)
+        }
+    }
+
+    static let defaultsKey = "yuting.server.appLanguage"
+
+    static var saved: AppLanguage {
+        UserDefaults.standard.string(forKey: defaultsKey).flatMap(AppLanguage.init) ?? .system
+    }
+
+    static func apply(_ language: AppLanguage) {
+        UserDefaults.standard.set(language.rawValue, forKey: defaultsKey)
+        if language == .system {
+            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+        } else {
+            UserDefaults.standard.set([language.rawValue], forKey: "AppleLanguages")
         }
     }
 }

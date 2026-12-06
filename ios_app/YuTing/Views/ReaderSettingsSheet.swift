@@ -29,16 +29,18 @@ struct ReaderSettingsSheet: View {
     var body: some View {
         AppNavigationView {
             Form {
-                Section {
-                    Toggle("显示拼音（上拼音下汉字）", isOn: $settings.showPinyin)
-                        .tint(BrandPalette.clownfishOrange)
+                if ReadingSettingsStore.supportsChineseLearningFeatures {
+                    Section {
+                        Toggle("显示拼音（上拼音下汉字）", isOn: $settings.showPinyin)
+                            .tint(BrandPalette.clownfishOrange)
 
-                    Toggle("儿童模式（小学一年级）", isOn: childModeBinding)
-                        .tint(BrandPalette.clownfishOrange)
-                } header: {
-                    Text("认字与拼音")
-                } footer: {
-                    Text("采用小学教学专用单层 a / g 拼音字体，按一年级课本标注「一 / 不」本调并智能判定多音字。开启儿童模式将自动放大字号、放慢语速并启用点字认字卡。")
+                        Toggle("儿童模式（小学一年级）", isOn: childModeBinding)
+                            .tint(BrandPalette.clownfishOrange)
+                    } header: {
+                        Text("认字与拼音")
+                    } footer: {
+                        Text("采用小学教学专用单层 a / g 拼音字体，按一年级课本标注「一 / 不」本调并智能判定多音字。开启儿童模式将自动放大字号、放慢语速并启用点字认字卡。")
+                    }
                 }
 
                 Section("语速") {
@@ -144,39 +146,42 @@ struct ReaderSettingsSheet: View {
                     .padding(.vertical, 4)
 
                     if settings.isChildModeEnabled {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("儿童字号")
-                                Spacer()
-                                Text("\(Int(settings.childFontSize)) pt")
-                                    .foregroundStyle(.secondary)
-                            }
-                            Slider(value: $settings.childFontSize, in: 22...36, step: 1)
-                                .tint(BrandPalette.clownfishOrange)
-                        }
+                        sliderSettingRow(title: String(localized: "儿童字号"), value: $settings.childFontSize, range: 22...36)
                     } else {
-                        VStack(alignment: .leading, spacing: 6) {
-                            HStack {
-                                Text("字号")
-                                Spacer()
-                                Text("\(Int(settings.fontSize)) pt")
-                                    .foregroundStyle(.secondary)
+                        sliderSettingRow(title: String(localized: "字号"), value: $settings.fontSize, range: 15...26)
+                    }
+
+                    sliderSettingRow(title: String(localized: "行距"), value: $settings.lineSpacing, range: 6...22)
+                }
+
+                Section {
+                    Picker("界面语言", selection: $settings.appLanguage) {
+                        ForEach(AppLanguage.allCases) { lang in
+                            if lang == .system {
+                                Text(lang.displayName).tag(lang)
+                            } else {
+                                Text(verbatim: lang.displayName).tag(lang)
                             }
-                            Slider(value: $settings.fontSize, in: 15...26, step: 1)
-                                .tint(BrandPalette.clownfishOrange)
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("行距")
-                            Spacer()
-                            Text("\(Int(settings.lineSpacing)) pt")
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $settings.lineSpacing, in: 6...22, step: 1)
-                            .tint(BrandPalette.clownfishOrange)
+                    if settings.needsLanguageRestart {
+                        Label("已切换语言，重新打开应用后完全生效。", systemImage: "arrow.clockwise.circle")
+                            .font(.caption)
+                            .foregroundStyle(BrandPalette.clownfishOrange)
                     }
+
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    } label: {
+                        Label("在系统设置中更改", systemImage: "gear")
+                    }
+                } header: {
+                    Text("语言")
+                } footer: {
+                    Text("切换语言后，重新打开应用即可完全生效。")
                 }
             }
             .navigationTitle("播放与阅读设置")
@@ -191,6 +196,19 @@ struct ReaderSettingsSheet: View {
                     settings.exitChildMode(player: player)
                 }
             }
+        }
+    }
+
+    private func sliderSettingRow(title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(Int(value.wrappedValue)) pt")
+                    .foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range, step: 1)
+                .tint(BrandPalette.clownfishOrange)
         }
     }
 }

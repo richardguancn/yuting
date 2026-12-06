@@ -9,6 +9,32 @@ from pathlib import Path
 
 
 _PROMPT = "You are a helpful assistant.<|endofprompt|>"
+_LOCALES_PATH = Path(__file__).resolve().parents[1] / "locales.json"
+_LOCALES_CACHE: dict[str, dict[str, str]] | None = None
+
+
+def _t(key: str) -> str:
+    global _LOCALES_CACHE
+    if _LOCALES_CACHE is None:
+        try:
+            _LOCALES_CACHE = json.loads(_LOCALES_PATH.read_text(encoding="utf-8"))
+        except OSError:
+            _LOCALES_CACHE = {}
+    entry = _LOCALES_CACHE.get(key)
+    if not entry:
+        return key
+    raw = os.environ.get("YUTING_LANG", "").strip().lower().replace("_", "-")
+    if not raw:
+        lang = "zh-Hans"
+    elif raw.startswith(("zh-hant", "zh-tw", "zh-hk", "zh-mo")):
+        lang = "zh-Hant"
+    elif raw.startswith("zh"):
+        lang = "zh-Hans"
+    elif raw.startswith("pt"):
+        lang = "pt-BR"
+    else:
+        lang = next((code for code in ("en", "ja", "ko", "es", "fr", "de", "it") if raw == code or raw.startswith(f"{code}-")), "en")
+    return entry.get(lang) or entry.get("en") or entry.get("zh-Hans") or key
 
 
 def _load_official_model(model_dir: Path, torch):
@@ -73,7 +99,7 @@ def _accelerate_flow(engine, torch) -> None:
             mel, cache = native_inference(**metal_args)
             return mel.cpu(), cache
         except (RuntimeError, NotImplementedError):
-            print("CosyVoice 3 RL 切换到 CPU 完成声音生成。", file=sys.stderr, flush=True)
+            print(_t("cosyvoice.cpu_fallback"), file=sys.stderr, flush=True)
             engine.flow.to("cpu")
             engine.flow.inference = native_inference
             return native_inference(**args)
@@ -100,14 +126,14 @@ def serve(model_dir: Path, reference: Path, scratch: Path) -> None:
     ], capture_output=True, check=True)
     reference_samples = np.frombuffer(result.stdout, dtype="<f4")
     if reference_samples.size < sample_rate // 2:
-        raise ValueError("参考音频至少需要半秒。")
+        raise ValueError(_t("cosyvoice.ref_too_short"))
     truncated = reference_samples.size > 30 * sample_rate
 
-    print("正在加载 CosyVoice 3 RL…", file=sys.stderr, flush=True)
+    print(_t("cosyvoice.loading"), file=sys.stderr, flush=True)
     model = _load_official_model(model_dir, torch)
     _skip_unused_text_logits(model.model)
     _accelerate_flow(model.model, torch)
-    print("CosyVoice 3 RL 已就绪。", file=sys.stderr, flush=True)
+    print(_t("cosyvoice.ready"), file=sys.stderr, flush=True)
 
     reference_wav = str(scratch / "reference.wav")
     sf.write(reference_wav, reference_samples[:30 * sample_rate], sample_rate, subtype="FLOAT")
@@ -129,7 +155,7 @@ def serve(model_dir: Path, reference: Path, scratch: Path) -> None:
                 chunks = model.inference_cross_lingual(_PROMPT + text, reference_wav, zero_shot_spk_id="author")
             parts = [chunk["tts_speech"].flatten().cpu().numpy() for chunk in chunks]
             if not parts or not any(part.size for part in parts):
-                raise RuntimeError("模型未生成可播放的语音。")
+                raise RuntimeError(_t("cosyvoice.no_speech"))
             sf.write(request["output"], np.concatenate(parts), sample_rate)
             print("{}", file=protocol)
         except Exception as error:

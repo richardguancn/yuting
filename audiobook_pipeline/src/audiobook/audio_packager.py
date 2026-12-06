@@ -13,6 +13,7 @@ from typing import Callable, Optional
 import numpy as np
 import soundfile as sf
 
+from .i18n import t
 from .text_normalizer import has_readable_text
 from .tts.base import TTSProvider
 
@@ -117,7 +118,7 @@ def synthesize_alignment_chapter(
             paragraph["sentences"] = readable
         sentences_flat.extend(readable)
     if skipped:
-        print(f"[{chapter_id}] 跳过 {skipped} 个无可朗读文字的片段。", flush=True)
+        print(t("packager.skipped_fragments", chapter_id=chapter_id, skipped=skipped), flush=True)
     if not sentences_flat:
         return 0, 0.0
 
@@ -159,7 +160,7 @@ def synthesize_alignment_chapter(
             staged.write_text(json.dumps(clips, ensure_ascii=False), encoding="utf-8")
 
     if completed_count > 0 and progress_cb:
-        progress_cb(completed_count, total, f"已恢复 {completed_count}/{total} 句")
+        progress_cb(completed_count, total, t("packager.resumed_progress", completed=completed_count, total=total))
 
     infer_seconds = 0.0
     if pending_items:
@@ -168,14 +169,14 @@ def synthesize_alignment_chapter(
         def _on_item_done(seq_idx: int, res) -> None:
             nonlocal completed_count
             if not res.audio.size or not np.isfinite(res.audio).all():
-                raise ValueError("合成结果没有可播放的音频")
+                raise ValueError(t("packager.empty_audio"))
             wav = _fade_edges(res.audio, res.sample_rate)
             with _staged_output(cache_paths[seq_idx]) as staged:
                 sf.write(staged, wav, res.sample_rate)
             completed_count += 1
             if progress_cb:
                 preview = " ".join(sentences_flat[seq_idx]["display_text"].splitlines())
-                progress_cb(completed_count, total, f"原文第 {seq_idx + 1} 句 · {preview}")
+                progress_cb(completed_count, total, t("packager.sentence_preview", index=seq_idx + 1, preview=preview))
 
         t0 = time.monotonic()
         if live_playback_dir is not None and batch_size > 1 and pending_items[0][0] == 0:
@@ -204,7 +205,7 @@ def synthesize_alignment_chapter(
                 prosody = sentence["prosody"]
                 wav, file_sr = sf.read(path, dtype="float32")
                 if file_sr != sr:
-                    raise ValueError(f"句子音频采样率不一致：{path.name}")
+                    raise ValueError(t("packager.sample_rate_mismatch", name=path.name))
                 before = max(0, round(sr * int(prosody.get("pause_before_ms", 0)) / 1000))
                 after = max(0, round(sr * int(prosody.get("pause_after_ms", 320)) / 1000))
                 chapter.write(np.zeros(before, dtype=np.float32))

@@ -35,135 +35,34 @@ private final class StringArrayBox: NSObject {
     }
 }
 
-/// 基于 JinZi 同款 `pinyin-pro` 的离线注音引擎，严格按小学课本标注「一 / 不」本调并支持多音字校对。
+/// 基于 `pinyin-pro` 的离线注音引擎：
+/// - 严格按小学课本标注「一 / 不」本调并从 `polyphone_dict.json` 加载高频多音字词典；
+/// - 非等长口语转写通过 `PinyinAlignmentMatcher` 锚点对齐，且按 Grapheme Cluster 对齐；
+/// - 预热可取消，且提供非阻塞缓存读 + 异步注音接口消除主线程阻塞。
 final class PinyinService: @unchecked Sendable {
     static let shared = PinyinService()
 
     private let queue = DispatchQueue(label: "com.gdy.yuting.pinyin", qos: .userInitiated)
     private let sentenceCache = NSCache<NSString, PinyinTokenArrayBox>()
     private let polyphonicCache = NSCache<NSString, StringArrayBox>()
+    private let preheatLock = NSLock()
+    private var preheatGeneration: UInt64 = 0
 
     private var jsContext: JSContext?
     private var annotateFn: JSValue?
     private var multipleFn: JSValue?
-
-    /// 对齐后端 `audiobook_pipeline/src/audiobook/polyphone.py` 的高频多音字词典（严格保持“一/不”本调）。
-    private static let customPolyphoneDict: [String: String] = [
-        "死心塌地": "sǐ xīn tā dì",
-        "幕天席地": "mù tiān xí dì",
-        "脚踏实地": "jiǎo tà shí dì",
-        "长不大": "zhǎng bù dà",
-        "长不高": "zhǎng bù gāo",
-        "长成": "zhǎng chéng",
-        "长高": "zhǎng gāo",
-        "长大": "zhǎng dà",
-        "成长": "chéng zhǎng",
-        "家长": "jiā zhǎng",
-        "长辈": "zhǎng bèi",
-        "年长": "nián zhǎng",
-        "助长": "zhù zhǎng",
-        "生长": "shēng zhǎng",
-        "长子": "zhǎng zǐ",
-        "长女": "zhǎng nǚ",
-        "长孙": "zhǎng sūn",
-        "痴长": "chī zhǎng",
-        "见长": "jiàn zhǎng",
-        "创伤": "chuāng shāng",
-        "重创": "zhòng chuāng",
-        "创口": "chuāng kǒu",
-        "创痛": "chuāng tòng",
-        "角色": "jué sè",
-        "主角": "zhǔ jué",
-        "配角": "pèi jué",
-        "角逐": "jué zhú",
-        "强迫": "qiǎng pò",
-        "勉强": "miǎn qiǎng",
-        "牵强": "qiān qiǎng",
-        "强求": "qiǎng qiú",
-        "强颜": "qiǎng yán",
-        "倔强": "jué jiàng",
-        "为人处世": "wéi rén chǔ shì",
-        "为人父母": "wéi rén fù mǔ",
-        "为人父": "wéi rén fù",
-        "为人母": "wéi rén mǔ",
-        "为人师": "wéi rén shī",
-        "难为": "nán wéi",
-        "自给自足": "zì jǐ zì zú",
-        "给予": "jǐ yǔ",
-        "供给": "gōng jǐ",
-        "补给": "bǔ jǐ",
-        "深恶痛绝": "shēn wù tòng jué",
-        "憎恶": "zēng wù",
-        "厌恶": "yàn wù",
-        "可恶": "kě wù",
-        "好恶": "hào wù",
-        "称职": "chèn zhí",
-        "称心": "chèn xīn",
-        "对称": "duì chèn",
-        "相称": "xiāng chèn",
-        "发人深省": "fā rén shēn xǐng",
-        "不省人事": "bù xǐng rén shì",
-        "反省": "fǎn xǐng",
-        "自省": "zì xǐng",
-        "省悟": "xǐng wù",
-        "设身处地": "shè shēn chǔ dì",
-        "相处": "xiāng chǔ",
-        "处于": "chǔ yú",
-        "处境": "chǔ jìng",
-        "处理": "chǔ lǐ",
-        "处世": "chǔ shì",
-        "惩处": "chéng chǔ",
-        "处分": "chǔ fèn",
-        "假性": "jiǎ xìng",
-        "埋怨": "mán yuàn",
-        "背负": "bēi fù",
-        "数以万计": "shǔ yǐ wàn jì",
-        "数不胜数": "shǔ bù shèng shǔ",
-        "屈指可数": "qū zhǐ kě shǔ",
-        "自吹自擂": "zì chuī zì léi",
-        "重疾": "zhòng jí",
-        "重担": "zhòng dàn",
-        "重任": "zhòng rèn",
-        "当作": "dàng zuò",
-        "当成": "dàng chéng",
-        "恰当": "qià dàng",
-        "妥当": "tuǒ dàng",
-        "上当": "shàng dàng",
-        "剥削": "bō xuē",
-        "削弱": "xuē ruò",
-        "情不自禁": "qíng bù zì jīn",
-        "忍俊不禁": "rěn jùn bù jīn",
-        "禁不住": "jīn bù zhù",
-        "宁可": "nìng kě",
-        "宁愿": "nìng yuàn",
-        "只得": "zhǐ děi",
-        "不由自主地": "bù yóu zì zhǔ de",
-        "不知不觉地": "bù zhī bù jué de",
-        "肆无忌惮地": "sì wú jì dàn de",
-        "无条件地": "wú tiáo jiàn de",
-        "一点点地": "yī diǎn diǎn de",
-        "一味地": "yī wèi de",
-        "不停地": "bù tíng de",
-        "默默地": "mò mò de",
-        "悄悄地": "qiāo qiāo de",
-        "拼命地": "pīn mìng de",
-        "彻底地": "chè dǐ de",
-        "深深地": "shēn shēn de",
-        "自然地": "zì rán de",
-        "慢慢地": "màn màn de",
-        "轻轻地": "qīng qīng de",
-        "静静地": "jìng jìng de",
-        "狠狠地": "hěn hěn de",
-        "冷冷地": "lěng lěng de",
-        "傻傻地": "shǎ shǎ de",
-        "乖乖地": "guāi guāi de",
-        "暗暗地": "àn àn de",
-        "盲目地": "máng mù de"
-    ]
+    private var isPinyinProLoaded = false
 
     private init() {
-        sentenceCache.countLimit = 4000
+        sentenceCache.countLimit = 6000
         polyphonicCache.countLimit = 4000
+    }
+
+    /// 仅查内存缓存（零阻塞，用于主线程快速布局/绘制；命中返回 tokens，未命中返回 nil）。
+    func cachedAnnotate(text: String, spokenText: String? = nil) -> [PinyinToken]? {
+        guard !text.isEmpty else { return [] }
+        let cacheKey = Self.cacheKey(text: text, spokenText: spokenText)
+        return sentenceCache.object(forKey: cacheKey)?.tokens
     }
 
     func annotate(sentence: SentenceItem) -> [PinyinToken] {
@@ -172,58 +71,39 @@ final class PinyinService: @unchecked Sendable {
 
     func annotate(text: String, spokenText: String? = nil) -> [PinyinToken] {
         guard !text.isEmpty else { return [] }
-        let cacheKey = "\(text)\u{001F}\(spokenText ?? "")" as NSString
+        let cacheKey = Self.cacheKey(text: text, spokenText: spokenText)
         if let cached = sentenceCache.object(forKey: cacheKey) {
             return cached.tokens
         }
 
-        let tokens = queue.sync { () -> [PinyinToken] in
+        return queue.sync {
             if let cached = sentenceCache.object(forKey: cacheKey) {
                 return cached.tokens
             }
-            ensureInitializedLocked()
-
-            var result = runAnnotateLocked(text)
-            if let spokenText, !spokenText.isEmpty, spokenText != text {
-                let displayChars = Array(text)
-                let spokenChars = Array(spokenText)
-                if displayChars.count == spokenChars.count && result.count == displayChars.count {
-                    var spokenTokens: [PinyinToken]?
-                    for idx in 0..<displayChars.count {
-                        let dCh = String(displayChars[idx])
-                        let sCh = String(spokenChars[idx])
-                        guard result[idx].isChinese,
-                              dCh != sCh,
-                              dCh != "一",
-                              dCh != "不",
-                              Self.isChineseChar(spokenChars[idx]) else {
-                            continue
-                        }
-                        let candidates = runAllPinyinsLocked(for: dCh)
-                        if candidates.count > 1 {
-                            if spokenTokens == nil {
-                                spokenTokens = runAnnotateLocked(spokenText)
-                            }
-                            if let spokenTokens, idx < spokenTokens.count {
-                                let spokenPy = spokenTokens[idx].pinyin
-                                if !spokenPy.isEmpty {
-                                    result[idx] = PinyinToken(
-                                        origin: result[idx].origin,
-                                        pinyin: spokenPy,
-                                        isChinese: true
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            sentenceCache.setObject(PinyinTokenArrayBox(result), forKey: cacheKey)
-            return result
+            return computeAndCacheLocked(text: text, spokenText: spokenText, cacheKey: cacheKey)
         }
+    }
 
-        return tokens
+    /// 异步批量注音：在 `.userInitiated` 后台并行完成计算，彻底消除主线程 `queue.sync` 阻塞与优先级反转。
+    func annotateAsync(items: [(text: String, spokenText: String?)]) async -> [[PinyinToken]] {
+        guard !items.isEmpty else { return [] }
+        return await withCheckedContinuation { continuation in
+            queue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(returning: items.map { _ in [] })
+                    return
+                }
+                let out = items.map { item -> [PinyinToken] in
+                    guard !item.text.isEmpty else { return [] }
+                    let key = Self.cacheKey(text: item.text, spokenText: item.spokenText)
+                    if let hit = self.sentenceCache.object(forKey: key) {
+                        return hit.tokens
+                    }
+                    return self.computeAndCacheLocked(text: item.text, spokenText: item.spokenText, cacheKey: key)
+                }
+                continuation.resume(returning: out)
+            }
+        }
     }
 
     func allPinyins(for character: String) -> [String] {
@@ -243,17 +123,76 @@ final class PinyinService: @unchecked Sendable {
         }
     }
 
-    /// 异步预热整章拼音缓存，切换章节或开启儿童模式时即刻流畅。
+    /// 可取消异步预热整章拼音缓存：快速切章时自动中止旧章预热，防止后台任务占锁阻塞主线程。
     func preheat(alignment: ChapterAlignment) {
+        preheatLock.lock()
+        preheatGeneration &+= 1
+        let gen = preheatGeneration
+        preheatLock.unlock()
+
         let title = alignment.title
         let sentences = alignment.flattenedSentences()
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        queue.async { [weak self] in
             guard let self else { return }
-            _ = self.annotate(text: title)
+            guard self.isCurrentPreheat(gen) else { return }
+            _ = self.computeIfUncachedLocked(text: title, spokenText: nil)
             for s in sentences {
-                _ = self.annotate(sentence: s)
+                guard self.isCurrentPreheat(gen) else { return }
+                _ = self.computeIfUncachedLocked(text: s.displayText, spokenText: s.spokenText)
             }
         }
+    }
+
+    private func isCurrentPreheat(_ gen: UInt64) -> Bool {
+        preheatLock.lock()
+        defer { preheatLock.unlock() }
+        return preheatGeneration == gen
+    }
+
+    private func computeIfUncachedLocked(text: String, spokenText: String?) -> [PinyinToken] {
+        guard !text.isEmpty else { return [] }
+        let key = Self.cacheKey(text: text, spokenText: spokenText)
+        if let hit = sentenceCache.object(forKey: key) {
+            return hit.tokens
+        }
+        return computeAndCacheLocked(text: text, spokenText: spokenText, cacheKey: key)
+    }
+
+    private func computeAndCacheLocked(text: String, spokenText: String?, cacheKey: NSString) -> [PinyinToken] {
+        ensureInitializedLocked()
+        var result = runAnnotateLocked(text)
+
+        if let spokenText, !spokenText.isEmpty, spokenText != text, !result.isEmpty {
+            let displayChars = Array(text)
+            let spokenChars = Array(spokenText)
+            if result.count == displayChars.count {
+                let spokenTokens = runAnnotateLocked(spokenText)
+                if spokenTokens.count == spokenChars.count {
+                    let aligned = PinyinAlignmentMatcher.alignSpokenToDisplay(
+                        displayChars: displayChars,
+                        spokenChars: spokenChars,
+                        spokenPinyins: spokenTokens.map(\.pinyin),
+                        baseDisplayPinyins: result.map(\.pinyin),
+                        allPinyinsForChar: { ch in
+                            self.runAllPinyinsLocked(for: String(ch))
+                        }
+                    )
+                    for idx in 0..<result.count where result[idx].isChinese && !aligned[idx].isEmpty {
+                        result[idx] = PinyinToken(origin: result[idx].origin, pinyin: aligned[idx], isChinese: true)
+                    }
+                }
+            }
+        }
+
+        // 仅当引擎正常加载完成时才写入持久化内存缓存，防止失败回退结果永久污染缓存
+        if isPinyinProLoaded {
+            sentenceCache.setObject(PinyinTokenArrayBox(result), forKey: cacheKey)
+        }
+        return result
+    }
+
+    private static func cacheKey(text: String, spokenText: String?) -> NSString {
+        "\(text)\u{001F}\(spokenText ?? "")" as NSString
     }
 
     private func ensureInitializedLocked() {
@@ -264,9 +203,11 @@ final class PinyinService: @unchecked Sendable {
         if let url = Bundle.main.url(forResource: "pinyin-pro.min", withExtension: "js"),
            let script = try? String(contentsOf: url, encoding: .utf8) {
             ctx.evaluateScript(script)
+            isPinyinProLoaded = ctx.evaluateScript("typeof pinyinPro !== 'undefined'")?.toBool() ?? false
         }
 
-        if let dictData = try? JSONSerialization.data(withJSONObject: Self.customPolyphoneDict, options: []),
+        if let dictURL = Bundle.main.url(forResource: "polyphone_dict", withExtension: "json"),
+           let dictData = try? Data(contentsOf: dictURL),
            let dictJSON = String(data: dictData, encoding: .utf8) {
             ctx.evaluateScript("""
             if (typeof pinyinPro !== 'undefined' && pinyinPro.customPinyin) {
@@ -279,13 +220,27 @@ final class PinyinService: @unchecked Sendable {
         function __yutingAnnotate(text) {
             if (typeof pinyinPro === 'undefined') return [];
             var res = pinyinPro.pinyin(text, { type: 'all', toneType: 'symbol', toneSandhi: false });
-            return res.map(function(item) {
-                return {
-                    origin: item.origin || '',
-                    pinyin: item.isZh ? (item.pinyin || '') : '',
-                    isZh: !!item.isZh
-                };
-            });
+            var out = [];
+            for (var i = 0; i < res.length; i++) {
+                var item = res[i];
+                var origin = item.origin || '';
+                if (!origin) continue;
+                var py = item.isZh ? (item.pinyin || '') : '';
+                var zh = !!item.isZh;
+                // 若遇到 UTF-16 代理对拆分成两项且无后续字符，保持与 Swift Grapheme 对齐合并
+                if (i + 1 < res.length && origin.length === 1) {
+                    var c = origin.charCodeAt(0);
+                    var nc = (res[i + 1].origin || '').charCodeAt(0);
+                    if (c >= 0xD800 && c <= 0xDBFF && nc >= 0xDC00 && nc <= 0xDFFF) {
+                        origin = origin + res[i + 1].origin;
+                        py = py || (res[i + 1].isZh ? (res[i + 1].pinyin || '') : '');
+                        zh = zh || !!res[i + 1].isZh;
+                        i++;
+                    }
+                }
+                out.push({ origin: origin, pinyin: py, isZh: zh });
+            }
+            return out;
         }
         function __yutingMultiple(ch) {
             if (typeof pinyinPro === 'undefined') return [];
@@ -300,7 +255,8 @@ final class PinyinService: @unchecked Sendable {
     }
 
     private func runAnnotateLocked(_ text: String) -> [PinyinToken] {
-        guard let annotateFn,
+        guard isPinyinProLoaded,
+              let annotateFn,
               let rawArray = annotateFn.call(withArguments: [text])?.toArray() else {
             return text.map { ch in
                 PinyinToken(origin: String(ch), pinyin: "", isChinese: Self.isChineseChar(ch))
@@ -316,9 +272,14 @@ final class PinyinService: @unchecked Sendable {
                 tokens.append(PinyinToken(origin: origin, pinyin: pinyin, isChinese: isZh))
             }
         }
-        if tokens.isEmpty && !text.isEmpty {
+        // 严格保证输出 token 数量与 Swift Array(text) 一一对应，彻底杜绝 Grapheme 与 UTF-16 偏移错位
+        if tokens.count != text.count {
             return text.map { ch in
-                PinyinToken(origin: String(ch), pinyin: "", isChinese: Self.isChineseChar(ch))
+                let s = String(ch)
+                if let matched = tokens.first(where: { $0.origin == s }) {
+                    return matched
+                }
+                return PinyinToken(origin: s, pinyin: "", isChinese: Self.isChineseChar(ch))
             }
         }
         return tokens
@@ -330,12 +291,14 @@ final class PinyinService: @unchecked Sendable {
             return cached.values
         }
         var unique: [String] = []
-        if let raw = multipleFn?.call(withArguments: [single])?.toArray() as? [String] {
+        if isPinyinProLoaded, let raw = multipleFn?.call(withArguments: [single])?.toArray() as? [String] {
             for py in raw where !py.isEmpty && !unique.contains(py) {
                 unique.append(py)
             }
         }
-        polyphonicCache.setObject(StringArrayBox(unique), forKey: key)
+        if isPinyinProLoaded {
+            polyphonicCache.setObject(StringArrayBox(unique), forKey: key)
+        }
         return unique
     }
 

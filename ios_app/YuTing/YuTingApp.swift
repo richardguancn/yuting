@@ -25,6 +25,7 @@ struct YuTingApp: App {
                 sync: sync,
                 p2p: p2p
             )
+            .environment(\.locale, settings.appLanguage.resolvedLocale)
             .onAppear {
                 player.attach(library: library, settings: settings, stats: stats)
                 p2p.attach(library: library, player: player)
@@ -32,18 +33,11 @@ struct YuTingApp: App {
             .onOpenURL { url in
                 guard url.pathExtension.lowercased() == "yutingbook" else { return }
                 Task {
-                    do {
-                        let manifest = try await BookPackageArchiver.importPackage(
-                            from: url,
-                            rootDirectory: library.rootDirectory
-                        ) { _ in }
-                        library.reload()
-                        if let updated = library.books.first(where: { $0.bookId == manifest.bookId }) {
-                            player.refreshBook(updated)
-                        }
-                        importAlertMessage = "已成功导入《\(manifest.title)》到你的书架。"
-                    } catch {
-                        importAlertMessage = "导入离线书籍包失败：\(error.localizedDescription)"
+                    if let manifest = await library.importPackageFile(from: url) {
+                        player.refreshBook(manifest)
+                        importAlertMessage = String(localized: "已成功导入《\(manifest.title)》到你的书架。")
+                    } else {
+                        importAlertMessage = String(localized: "导入离线书籍包失败：\(library.errorMessage ?? "")")
                     }
                 }
             }

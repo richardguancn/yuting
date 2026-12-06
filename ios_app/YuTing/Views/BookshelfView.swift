@@ -36,11 +36,19 @@ struct BookshelfView: View {
     }
 
     private enum ShelfFilter: String, CaseIterable, Identifiable {
-        case all = "全部"
-        case listening = "在听"
-        case finished = "已听完"
+        case all
+        case listening
+        case finished
 
         var id: String { rawValue }
+
+        var displayName: String {
+            switch self {
+            case .all: return String(localized: "全部")
+            case .listening: return String(localized: "在听")
+            case .finished: return String(localized: "已听完")
+            }
+        }
     }
 
     private let columns = [
@@ -93,7 +101,7 @@ struct BookshelfView: View {
                                 .padding(.horizontal, BrandPalette.pagePadding)
 
                                 if filteredBooks.isEmpty {
-                                    Text(shelfFilter == .finished ? "还没有标为“已听完”的书籍。" : "当前没有正在收听的书籍。")
+                                    Text(shelfFilter == .finished ? String(localized: "还没有标为“已听完”的书籍。") : String(localized: "当前没有正在收听的书籍。"))
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                         .frame(maxWidth: .infinity)
@@ -107,6 +115,7 @@ struct BookshelfView: View {
                                     .padding(.horizontal, BrandPalette.pagePadding)
                                 }
                             }
+                            .animation(.spring(response: 0.3, dampingFraction: 0.85), value: shelfFilter)
                         }
                         .padding(.top, 12)
                         .padding(.bottom, player.currentBook != nil ? 96 : 28)
@@ -121,8 +130,10 @@ struct BookshelfView: View {
                         openReader(book: book, jumpTarget: nil, mode: .lyrics)
                     }
                 }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
-            .navigationTitle(settings.isChildModeEnabled ? "鱼听 · 儿童认字" : "鱼听")
+            .animation(.spring(response: 0.32, dampingFraction: 0.85), value: player.currentBook?.bookId)
+            .navigationTitle(settings.isChildModeEnabled ? String(localized: "鱼听 · 儿童认字") : String(localized: "鱼听"))
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if settings.isChildModeEnabled {
@@ -145,7 +156,7 @@ struct BookshelfView: View {
                             .foregroundStyle(BrandPalette.oceanTeal)
                         }
                         .accessibilityLabel("打开生字本")
-                        .accessibilityValue("\(vocabulary.unmasteredCount) 个待掌握生字")
+                        .accessibilityValue(String(localized: "\(vocabulary.unmasteredCount) 个待掌握生字"))
                     } else {
                         Button {
                             showGlobalSearch = true
@@ -204,18 +215,12 @@ struct BookshelfView: View {
             ) { result in
                 if case .success(let urls) = result, let first = urls.first {
                     Task {
-                        do {
-                            let manifest = try await BookPackageArchiver.importPackage(
-                                from: first,
-                                rootDirectory: library.rootDirectory
-                            ) { _ in }
-                            library.reload()
-                            if let updated = library.books.first(where: { $0.bookId == manifest.bookId }) {
-                                player.refreshBook(updated)
-                            }
-                            packageStatusMessage = "已成功导入《\(manifest.title)》。"
-                        } catch {
-                            packageStatusMessage = "导入失败：\(error.localizedDescription)"
+                        if let manifest = await library.importPackageFile(from: first) {
+                            player.refreshBook(manifest)
+                            packageStatusMessage = String(localized: "已成功导入《\(manifest.title)》。")
+                        } else if let err = library.errorMessage {
+                            packageStatusMessage = String(localized: "导入失败：\(err)")
+                            library.errorMessage = nil
                         }
                     }
                 }
@@ -279,18 +284,50 @@ struct BookshelfView: View {
                 } label: {
                     Label("划线记录", systemImage: "highlighter")
                 }
-                Button {
-                    destination = .vocabulary
-                } label: {
-                    Label("我的生字本 (\(vocabulary.items.count))", systemImage: "character.book.closed.zh")
-                }
-                Button {
-                    settings.enterChildMode(player: player)
-                } label: {
-                    Label("进入儿童认字模式", systemImage: "face.smiling")
+                if ReadingSettingsStore.supportsChineseLearningFeatures {
+                    Button {
+                        destination = .vocabulary
+                    } label: {
+                        Label("我的生字本 (\(vocabulary.items.count))", systemImage: "character.book.closed.zh")
+                    }
+                    Button {
+                        settings.enterChildMode(player: player)
+                    } label: {
+                        Label("进入儿童认字模式", systemImage: "face.smiling")
+                    }
                 }
 
                 Divider()
+
+                Menu {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Button {
+                            guard settings.appLanguage != lang else { return }
+                            settings.appLanguage = lang
+                            packageStatusMessage = String(localized: "已切换语言，重新打开应用后完全生效。")
+                        } label: {
+                            if settings.appLanguage == lang {
+                                Label {
+                                    if lang == .system {
+                                        Text(lang.displayName)
+                                    } else {
+                                        Text(verbatim: lang.displayName)
+                                    }
+                                } icon: {
+                                    Image(systemName: "checkmark")
+                                }
+                            } else {
+                                if lang == .system {
+                                    Text(lang.displayName)
+                                } else {
+                                    Text(verbatim: lang.displayName)
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label("语言", systemImage: "globe")
+                }
 
                 Button {
                     library.reload()
@@ -347,9 +384,11 @@ struct BookshelfView: View {
             ForEach(ShelfFilter.allCases) { item in
                 let selected = shelfFilter == item
                 Button {
-                    shelfFilter = item
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        shelfFilter = item
+                    }
                 } label: {
-                    Text(item.rawValue)
+                    Text(item.displayName)
                         .font(.caption.weight(selected ? .semibold : .regular))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
@@ -365,53 +404,48 @@ struct BookshelfView: View {
     }
 
     private var emptyStateView: some View {
-        VStack(spacing: 18) {
-            Image(systemName: "headphones.circle.fill")
-                .font(.system(size: 68))
-                .foregroundStyle(BrandPalette.clownfishOrange)
+        EmptyStatePlaceholder(
+            systemImage: "headphones.circle.fill",
+            iconSize: 68,
+            iconColor: BrandPalette.clownfishOrange,
+            title: String(localized: "书架还是空的"),
+            subtitle: String(localized: "你可以连接 Mac 书库下载离线有声书，或使用 P2P 点对点传书接收好友分享的书籍。"),
+            titleFont: .title2.weight(.bold)
+        ) {
+            VStack(spacing: 14) {
+                HStack(spacing: 12) {
+                    Button {
+                        showSyncSheet = true
+                    } label: {
+                        Label("连接 Mac 传书", systemImage: "arrow.down.circle.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(BrandPalette.clownfishOrange, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
 
-            Text("书架还是空的")
-                .font(.title2.weight(.bold))
-
-            Text("你可以连接 Mac 书库下载离线有声书，或使用 P2P 点对点传书接收好友分享的书籍。")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 36)
-
-            HStack(spacing: 12) {
-                Button {
-                    showSyncSheet = true
-                } label: {
-                    Label("连接 Mac 传书", systemImage: "arrow.down.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                        .background(BrandPalette.clownfishOrange, in: Capsule())
-                        .foregroundStyle(.white)
+                    Button {
+                        p2pPreselectedBook = nil
+                        showP2PSheet = true
+                    } label: {
+                        Label("P2P 接收", systemImage: "dot.radiowaves.left.and.right")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 12)
+                            .background(BrandPalette.oceanTeal, in: Capsule())
+                            .foregroundStyle(.white)
+                    }
                 }
+                .padding(.top, 6)
 
-                Button {
-                    p2pPreselectedBook = nil
-                    showP2PSheet = true
-                } label: {
-                    Label("P2P 接收", systemImage: "dot.radiowaves.left.and.right")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                        .background(BrandPalette.oceanTeal, in: Capsule())
-                        .foregroundStyle(.white)
+                Button("或导入 .yutingbook / 有声书文件夹") {
+                    showPackageImporter = true
                 }
+                .font(.footnote)
+                .foregroundStyle(BrandPalette.oceanTeal)
             }
-            .padding(.top, 6)
-
-            Button("或导入 .yutingbook / 有声书文件夹") {
-                showPackageImporter = true
-            }
-            .font(.footnote)
-            .foregroundStyle(BrandPalette.oceanTeal)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func continueListeningCard(_ book: BookManifest) -> some View {
@@ -426,7 +460,7 @@ struct BookshelfView: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 6) {
-                    Text(isFinished ? "已听完" : "继续听书")
+                    Text(isFinished ? String(localized: "已听完") : String(localized: "继续听书"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(isFinished ? BrandPalette.oceanTeal : BrandPalette.clownfishOrange)
 
@@ -455,14 +489,14 @@ struct BookshelfView: View {
                         }
                         openReader(book: book, jumpTarget: nil)
                     } label: {
-                        Label(isFinished ? "重听一遍" : "继续播放", systemImage: isFinished ? "arrow.counterclockwise" : "play.fill")
+                        Label(isFinished ? String(localized: "重听一遍") : String(localized: "继续播放"), systemImage: isFinished ? "arrow.counterclockwise" : "play.fill")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .background(BrandPalette.clownfishOrange, in: Capsule())
                             .foregroundStyle(.white)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressScaleButtonStyle(scale: 0.95))
 
                     if let saved, !isFinished {
                         Text(TimeFormatter.string(fromMs: saved.positionMs))
@@ -488,38 +522,40 @@ struct BookshelfView: View {
         let isFinished = stats.isBookFinished(book.bookId)
         let hlCount = highlights.highlightCount(for: book.bookId)
 
-        return VStack(alignment: .leading, spacing: 8) {
-            coverView(book, width: nil, height: 210, isFinished: isFinished)
+        return Button {
+            openReader(book: book, jumpTarget: nil)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                coverView(book, width: nil, height: 210, isFinished: isFinished)
 
-            Text(book.title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(book.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(book.author)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+                Text(book.author)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
-            HStack(spacing: 6) {
-                Text("已离线 \(readyCount)/\(book.chapters.count) 章")
-                    .font(.caption2)
-                    .foregroundStyle(BrandPalette.oceanTeal)
-
-                Spacer()
-
-                if hlCount > 0 {
-                    Label("\(hlCount)", systemImage: "highlighter")
+                HStack(spacing: 6) {
+                    Text("已离线 \(readyCount)/\(book.chapters.count) 章")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(BrandPalette.oceanTeal)
+
+                    Spacer()
+
+                    if hlCount > 0 {
+                        Label("\(hlCount)", systemImage: "highlighter")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+            .contentShape(Rectangle())
         }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            openReader(book: book, jumpTarget: nil)
-        }
+        .buttonStyle(PressScaleButtonStyle(scale: 0.97))
         .contextMenu {
             Button {
                 openReader(book: book, jumpTarget: nil)
@@ -536,7 +572,7 @@ struct BookshelfView: View {
                 Button {
                     stats.toggleBookFinished(book: book)
                 } label: {
-                    Label(isFinished ? "取消已听完标记" : "标记为已听完", systemImage: isFinished ? "checkmark.circle.badge.xmark" : "checkmark.seal.fill")
+                    Label(isFinished ? String(localized: "取消已听完标记") : String(localized: "标记为已听完"), systemImage: isFinished ? "checkmark.circle.badge.xmark" : "checkmark.seal.fill")
                 }
                 Divider()
                 Button(role: .destructive) {
@@ -550,8 +586,26 @@ struct BookshelfView: View {
 
     @ViewBuilder
     private func coverView(_ book: BookManifest, width: CGFloat?, height: CGFloat, isFinished: Bool = false) -> some View {
+        ShelfCoverThumbnail(book: book, library: library, width: width, height: height, isFinished: isFinished)
+    }
+}
+
+/// 书架专用的异步解码封面图：先命缓存、后台降采样解码大图，滑屏不掉帧。
+private struct ShelfCoverThumbnail: View {
+    let book: BookManifest
+    let library: BookLibraryStore
+    let width: CGFloat?
+    let height: CGFloat
+    let isFinished: Bool
+
+    @State private var loadedImage: UIImage?
+
+    var body: some View {
+        let displayImage = loadedImage ?? library.cachedCoverImage(for: book)
+        let targetPx = max(200, Int(max(width ?? 220, height) * 2.2))
+
         Group {
-            if let img = library.coverImage(for: book) {
+            if let img = displayImage {
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
@@ -597,6 +651,16 @@ struct BookshelfView: View {
             }
         }
         .shadow(color: .black.opacity(0.1), radius: 6, y: 3)
+        .task(id: "\(book.bookId)|\(book.coverImage ?? "")|\(targetPx)") {
+            if let cached = library.cachedCoverImage(for: book) {
+                loadedImage = cached
+                return
+            }
+            let thumb = await library.loadCoverThumbnailAsync(for: book, maxPixelSize: targetPx)
+            if !Task.isCancelled {
+                loadedImage = thumb
+            }
+        }
     }
 }
 

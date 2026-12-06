@@ -11,24 +11,22 @@ final class LocalHTTPServer: @unchecked Sendable {
         case failed(String)
     }
 
+    private struct RequestContext: Sendable {
+        let connection: NWConnection
+        let clientIP: String
+        let method: String
+        let path: String
+        var isHead: Bool { method == "HEAD" }
+    }
+
     var onStateChange: (@Sendable (State) -> Void)?
     var onRequestLog: (@Sendable (RequestLogEntry) -> Void)?
 
     private let queue = DispatchQueue(label: "com.gdy.yuting.server.http", qos: .userInitiated)
+    private let ioQueue = DispatchQueue(label: "com.gdy.yuting.server.http-io", qos: .userInitiated, attributes: .concurrent)
     private var listener: NWListener?
     private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private var audiobooksDir: URL
-    private var currentPort: Int = 8765
-
-    static func fileVersion(at url: URL) -> (size: Int, tag: String)? {
-        var info = stat()
-        guard stat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else { return nil }
-        return (Int(info.st_size), entityTag(info))
-    }
-
-    private static func entityTag(_ info: stat) -> String {
-        "\"\(info.st_dev)-\(info.st_ino)-\(info.st_size)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)-\(info.st_ctimespec.tv_sec)-\(info.st_ctimespec.tv_nsec)\""
-    }
 
     init(audiobooksDir: URL) {
         self.audiobooksDir = audiobooksDir.resolvingSymlinksInPath().standardizedFileURL
@@ -44,9 +42,8 @@ final class LocalHTTPServer: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             self.stopInternal()
-            self.currentPort = port
             guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)), port > 0 && port <= 65535 else {
-                self.notifyState(.failed("端口号无效：\(port)，请使用 1–65535"))
+                self.notifyState(.failed(String(localized: "端口号无效：\(port)，请使用 1–65535")))
                 return
             }
 
@@ -58,8 +55,8 @@ final class LocalHTTPServer: @unchecked Sendable {
                 let newListener = try NWListener(using: params, on: nwPort)
                 self.listener = newListener
 
-                newListener.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
+                newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                    guard let self, let newListener, self.listener === newListener else { return }
                     switch state {
                     case .ready:
                         self.notifyState(.running(port: port))
@@ -69,22 +66,25 @@ final class LocalHTTPServer: @unchecked Sendable {
                     case .cancelled:
                         break
                     case .waiting(let error):
-                        if case .posix(let code) = error, code == .EADDRINUSE {
-                            self.notifyState(.failed(Self.describeListenerError(error, port: port)))
-                            self.stopInternal()
-                        }
+                        // 无论 EADDRINUSE 还是 EACCES/其他绑定错误，均立即失败反馈而非永久停留在 .starting
+                        self.notifyState(.failed(Self.describeListenerError(error, port: port)))
+                        self.stopInternal()
                     default:
                         break
                     }
                 }
 
-                newListener.newConnectionHandler = { [weak self] conn in
-                    self?.accept(conn)
+                newListener.newConnectionHandler = { [weak self, weak newListener] conn in
+                    guard let self, let newListener, self.listener === newListener else {
+                        conn.cancel()
+                        return
+                    }
+                    self.accept(conn)
                 }
 
                 newListener.start(queue: self.queue)
             } catch {
-                self.notifyState(.failed("无法启动监听：\(error.localizedDescription)"))
+                self.notifyState(.failed(String(localized: "无法启动监听：\(error.localizedDescription)")))
             }
         }
     }
@@ -97,8 +97,12 @@ final class LocalHTTPServer: @unchecked Sendable {
     }
 
     private func stopInternal() {
-        listener?.cancel()
-        listener = nil
+        if let old = listener {
+            old.stateUpdateHandler = nil
+            old.newConnectionHandler = nil
+            old.cancel()
+            listener = nil
+        }
         for (_, conn) in activeConnections {
             conn.cancel()
         }
@@ -111,19 +115,28 @@ final class LocalHTTPServer: @unchecked Sendable {
 
     private static func describeListenerError(_ error: NWError, port: Int) -> String {
         if case .posix(let code) = error, code == .EADDRINUSE {
-            return "端口 \(port) 已被占用（可能终端仍在运行 uv run audiobook serve），请停止旧服务或更换端口。"
+            return String(localized: "端口 \(port) 已被占用（可能终端仍在运行 uv run audiobook serve），请停止旧服务或更换端口。")
         }
-        return "服务监听失败：\(error.localizedDescription)"
+        return String(localized: "服务监听失败：\(error.localizedDescription)")
     }
 
     private func accept(_ connection: NWConnection) {
         let id = ObjectIdentifier(connection)
         activeConnections[id] = connection
 
+        // 空闲/半开连接 15 秒超时，防止慢客户端或 preconnect 耗尽 FD
+        let timeoutWork = DispatchWorkItem { [weak self, weak connection] in
+            guard let self, let connection else { return }
+            self.activeConnections.removeValue(forKey: id)
+            connection.cancel()
+        }
+        queue.asyncAfter(deadline: .now() + 15.0, execute: timeoutWork)
+
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             switch state {
             case .failed, .cancelled:
+                timeoutWork.cancel()
                 self.activeConnections.removeValue(forKey: id)
             default:
                 break
@@ -131,185 +144,148 @@ final class LocalHTTPServer: @unchecked Sendable {
         }
 
         connection.start(queue: queue)
-        receiveRequestHeader(on: connection, buffer: Data())
+        receiveRequestHeader(
+            on: connection,
+            buffer: Data(),
+            scanner: HTTPHeaderScanner(maxHeaderBytes: 64 * 1024),
+            timeoutWork: timeoutWork
+        )
     }
 
-    private func receiveRequestHeader(on connection: NWConnection, buffer: Data) {
+    private func receiveRequestHeader(
+        on connection: NWConnection,
+        buffer: Data,
+        scanner: HTTPHeaderScanner,
+        timeoutWork: DispatchWorkItem
+    ) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, isComplete, error in
             guard let self else { return }
             if error != nil {
+                timeoutWork.cancel()
                 connection.cancel()
                 return
             }
 
             var nextBuffer = buffer
+            var nextScanner = scanner
             if let data, !data.isEmpty {
                 nextBuffer.append(data)
             }
 
-            if nextBuffer.count > 65536 {
-                self.sendJSONError(on: connection, status: 431, reason: "Request Header Fields Too Large", clientIP: self.clientIP(of: connection), method: "GET", path: "/")
+            switch nextScanner.scan(buffer: nextBuffer) {
+            case .headerTooLarge:
+                timeoutWork.cancel()
+                let ctx = RequestContext(connection: connection, clientIP: self.clientIP(of: connection), method: "GET", path: "/")
+                self.sendJSONError(ctx, status: 431, reason: "Request Header Fields Too Large")
                 return
-            }
-
-            let separator = Data("\r\n\r\n".utf8)
-            if let range = nextBuffer.range(of: separator) {
-                let headerData = nextBuffer.subdata(in: 0..<range.lowerBound)
+            case .found(let headerEndIndex):
+                timeoutWork.cancel()
+                let sepEnd = max(0, headerEndIndex - HTTPHeaderScanner.delimiter.count)
+                let headerData = nextBuffer.subdata(in: 0..<sepEnd)
                 self.handleHTTPRequest(headerData: headerData, connection: connection)
                 return
+            case .incomplete:
+                if isComplete {
+                    timeoutWork.cancel()
+                    connection.cancel()
+                    return
+                }
+                self.receiveRequestHeader(on: connection, buffer: nextBuffer, scanner: nextScanner, timeoutWork: timeoutWork)
             }
-
-            if isComplete {
-                connection.cancel()
-                return
-            }
-
-            self.receiveRequestHeader(on: connection, buffer: nextBuffer)
         }
     }
 
     private func handleHTTPRequest(headerData: Data, connection: NWConnection) {
         let clientIP = clientIP(of: connection)
-        guard let raw = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
-            sendJSONError(on: connection, status: 400, reason: "Bad Request", clientIP: clientIP, method: "?", path: "/")
+        guard case .success(let req) = HTTPRequestParser.parse(headerData: headerData) else {
+            sendJSONError(RequestContext(connection: connection, clientIP: clientIP, method: "?", path: "/"), status: 400, reason: "Bad Request")
             return
         }
 
-        let lines = raw.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else {
-            sendJSONError(on: connection, status: 400, reason: "Bad Request", clientIP: clientIP, method: "?", path: "/")
+        let ctx = RequestContext(connection: connection, clientIP: clientIP, method: req.method, path: req.path)
+        guard req.method == "GET" || req.method == "HEAD" else {
+            sendJSONError(ctx, status: 405, reason: "Method Not Allowed")
             return
         }
 
-        let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else {
-            sendJSONError(on: connection, status: 400, reason: "Bad Request", clientIP: clientIP, method: "?", path: "/")
+        if req.path == "/" || req.path == "/health" {
+            sendJSON(HealthResponse(ok: true, service: "YuTing Library Server"), status: 200, ctx: ctx)
             return
         }
 
-        let method = String(parts[0]).uppercased()
-        let rawTarget = String(parts[1])
-        let rawPath = rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "/"
-        let path = rawPath.removingPercentEncoding ?? rawPath
-
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[key] = val
+        let rootDir = audiobooksDir
+        if req.path == "/api/books" {
+            // 将全书库扫描与 JSON 编码移至并发 I/O 队列，不阻塞 NWListener 串行收包队列
+            ioQueue.async { [weak self] in
+                guard let self else { return }
+                let books = BookScanner.scanForAPI(audiobooksDir: rootDir)
+                self.sendJSON(RemoteBooksResponse(books: books), status: 200, ctx: ctx)
             }
-        }
-
-        guard method == "GET" || method == "HEAD" else {
-            sendJSONError(on: connection, status: 405, reason: "Method Not Allowed", clientIP: clientIP, method: method, path: path)
             return
         }
 
-        let isHead = (method == "HEAD")
-
-        if path == "/" || path == "/health" {
-            let payload = HealthResponse(ok: true, service: "YuTing Library Server")
-            sendJSON(payload, status: 200, isHead: isHead, on: connection, clientIP: clientIP, method: method, path: path)
+        if req.path.hasPrefix("/books/") {
+            let rel = String(req.path.dropFirst("/books/".count))
+            ioQueue.async { [weak self] in
+                self?.serveBookFile(relativePath: rel, headers: req.headers, rootDir: rootDir, ctx: ctx)
+            }
             return
         }
 
-        if path == "/api/books" {
-            let books = BookScanner.scanForAPI(audiobooksDir: audiobooksDir)
-            let payload = RemoteBooksResponse(books: books)
-            sendJSON(payload, status: 200, isHead: isHead, on: connection, clientIP: clientIP, method: method, path: path)
-            return
-        }
-
-        if path.hasPrefix("/books/") {
-            let rel = String(path.dropFirst("/books/".count))
-            serveBookFile(relativePath: rel, headers: headers, isHead: isHead, on: connection, clientIP: clientIP, method: method, path: path)
-            return
-        }
-
-        sendJSONError(on: connection, status: 404, reason: "Not found", clientIP: clientIP, method: method, path: path)
+        sendJSONError(ctx, status: 404, reason: "Not found")
     }
 
     private func serveBookFile(
         relativePath: String,
         headers: [String: String],
-        isHead: Bool,
-        on connection: NWConnection,
-        clientIP: String,
-        method: String,
-        path: String
+        rootDir: URL,
+        ctx: RequestContext
     ) {
-        let root = audiobooksDir.resolvingSymlinksInPath().standardizedFileURL
-        let rootPath = root.path.hasSuffix("/") ? root.path : root.path + "/"
-        let target = root.appendingPathComponent(relativePath).resolvingSymlinksInPath().standardizedFileURL
-
-        guard target.path.hasPrefix(rootPath) else {
-            sendJSONError(on: connection, status: 403, reason: "Forbidden", clientIP: clientIP, method: method, path: path)
+        guard YuTingPathSafety.isAllowedPublicBookSubpath(relativePath) else {
+            let status = YuTingPathSafety.isSafeRelativePath(relativePath) ? 404 : 403
+            sendJSONError(ctx, status: status, reason: status == 403 ? "Forbidden" : "Not found")
             return
         }
 
-        guard Self.fileVersion(at: target) != nil, let handle = try? FileHandle(forReadingFrom: target) else {
-            sendJSONError(on: connection, status: 404, reason: "Not found", clientIP: clientIP, method: method, path: path)
+        let target = rootDir.appendingPathComponent(relativePath)
+        guard YuTingPathSafety.isDescendant(target, ofRoot: rootDir) else {
+            sendJSONError(ctx, status: 403, reason: "Forbidden")
             return
+        }
+
+        guard let handle = try? FileHandle(forReadingFrom: target) else {
+            sendJSONError(ctx, status: 404, reason: "Not found")
+            return
+        }
+
+        var shouldCloseHandle = true
+        defer {
+            if shouldCloseHandle {
+                try? handle.close()
+            }
         }
 
         var info = stat()
         guard fstat(handle.fileDescriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            sendJSONError(on: connection, status: 404, reason: "Not found", clientIP: clientIP, method: method, path: path)
+            sendJSONError(ctx, status: 404, reason: "Not found")
             return
         }
+
         let fileSize = info.st_size
-        let tag = Self.entityTag(info)
+        let tag = "\"\(info.st_dev)-\(info.st_ino)-\(info.st_size)-\(info.st_mtimespec.tv_sec)-\(info.st_mtimespec.tv_nsec)-\(info.st_ctimespec.tv_sec)-\(info.st_ctimespec.tv_nsec)\""
         let contentType = Self.mimeType(for: target)
 
-        if let rangeHeader = headers["range"], rangeHeader.lowercased().hasPrefix("bytes="),
-           headers["if-range"] == nil || headers["if-range"] == tag {
-            let spec = String(rangeHeader.dropFirst("bytes=".count))
-                .trimmingCharacters(in: .whitespaces)
-                .split(separator: ",", maxSplits: 1)
-                .first
-                .map(String.init) ?? ""
+        let ifRangeOK = HTTPByteRangeParser.matchesIfRange(headers["if-range"], currentStrongETag: tag)
+        let rangeResult = ifRangeOK
+            ? HTTPByteRangeParser.parse(header: headers["range"], fileSize: fileSize)
+            : .none
 
-            let bounds = spec.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-            guard bounds.count == 2 else {
-                sendRangeNotSatisfiable(fileSize: fileSize, on: connection, clientIP: clientIP, method: method, path: path)
-                return
-            }
+        switch rangeResult {
+        case .unsatisfiable:
+            sendRangeNotSatisfiable(fileSize: fileSize, ctx: ctx)
+            return
 
-            let startStr = bounds[0]
-            let endStr = bounds[1]
-            let start: Int64
-            let end: Int64
-
-            if startStr.isEmpty {
-                guard let suffix = Int64(endStr), suffix > 0 else {
-                    sendRangeNotSatisfiable(fileSize: fileSize, on: connection, clientIP: clientIP, method: method, path: path)
-                    return
-                }
-                start = max(0, fileSize - suffix)
-                end = fileSize - 1
-            } else {
-                guard let parsedStart = Int64(startStr) else {
-                    sendRangeNotSatisfiable(fileSize: fileSize, on: connection, clientIP: clientIP, method: method, path: path)
-                    return
-                }
-                start = parsedStart
-                if endStr.isEmpty {
-                    end = fileSize - 1
-                } else {
-                    guard let parsedEnd = Int64(endStr) else {
-                        sendRangeNotSatisfiable(fileSize: fileSize, on: connection, clientIP: clientIP, method: method, path: path)
-                        return
-                    }
-                    end = min(parsedEnd, fileSize - 1)
-                }
-            }
-
-            if fileSize == 0 || start < 0 || start >= fileSize || end < start {
-                sendRangeNotSatisfiable(fileSize: fileSize, on: connection, clientIP: clientIP, method: method, path: path)
-                return
-            }
-
+        case .single(let start, let end):
             let length = end - start + 1
             let header = Self.buildHTTPHeader(
                 status: 206,
@@ -323,44 +299,24 @@ final class LocalHTTPServer: @unchecked Sendable {
                     ("Connection", "close"),
                 ]
             )
-            streamFile(
-                handle: handle,
-                headerData: header,
-                offset: UInt64(start),
-                length: length,
-                isHead: isHead,
-                statusCode: 206,
-                on: connection,
-                clientIP: clientIP,
-                method: method,
-                path: path
-            )
-            return
-        }
+            shouldCloseHandle = false
+            streamFile(handle: handle, headerData: header, offset: UInt64(start), length: length, statusCode: 206, ctx: ctx)
 
-        let header = Self.buildHTTPHeader(
-            status: 200,
-            reason: "OK",
-            headers: [
-                ("Content-Type", contentType),
-                ("Accept-Ranges", "bytes"),
-                ("ETag", tag),
-                ("Content-Length", "\(fileSize)"),
-                ("Connection", "close"),
-            ]
-        )
-        streamFile(
-            handle: handle,
-            headerData: header,
-            offset: 0,
-            length: fileSize,
-            isHead: isHead,
-            statusCode: 200,
-            on: connection,
-            clientIP: clientIP,
-            method: method,
-            path: path
-        )
+        case .none, .multiple:
+            let header = Self.buildHTTPHeader(
+                status: 200,
+                reason: "OK",
+                headers: [
+                    ("Content-Type", contentType),
+                    ("Accept-Ranges", "bytes"),
+                    ("ETag", tag),
+                    ("Content-Length", "\(fileSize)"),
+                    ("Connection", "close"),
+                ]
+            )
+            shouldCloseHandle = false
+            streamFile(handle: handle, headerData: header, offset: 0, length: fileSize, statusCode: 200, ctx: ctx)
+        }
     }
 
     private func streamFile(
@@ -368,19 +324,15 @@ final class LocalHTTPServer: @unchecked Sendable {
         headerData: Data,
         offset: UInt64,
         length: Int64,
-        isHead: Bool,
         statusCode: Int,
-        on connection: NWConnection,
-        clientIP: String,
-        method: String,
-        path: String
+        ctx: RequestContext
     ) {
-        if isHead || length == 0 {
+        if ctx.isHead || length == 0 {
             try? handle.close()
-            connection.send(content: headerData, isComplete: true, completion: .contentProcessed { _ in
-                connection.cancel()
+            ctx.connection.send(content: headerData, isComplete: true, completion: .contentProcessed { _ in
+                ctx.connection.cancel()
             })
-            logRequest(clientIP: clientIP, method: method, path: path, status: statusCode, bytes: 0)
+            logRequest(ctx, status: statusCode, bytes: 0)
             return
         }
 
@@ -388,109 +340,77 @@ final class LocalHTTPServer: @unchecked Sendable {
             try handle.seek(toOffset: offset)
         } catch {
             try? handle.close()
-            sendJSONError(on: connection, status: 500, reason: "Read error", clientIP: clientIP, method: method, path: path)
+            sendJSONError(ctx, status: 500, reason: "Read error")
             return
         }
 
-        connection.send(content: headerData, completion: .contentProcessed { [weak self] error in
+        ctx.connection.send(content: headerData, completion: .contentProcessed { [weak self] error in
             guard let self else {
                 try? handle.close()
                 return
             }
             if error != nil {
                 try? handle.close()
-                connection.cancel()
+                ctx.connection.cancel()
                 return
             }
-            self.sendNextChunk(
-                handle: handle,
-                remaining: length,
-                totalSent: Int(length),
-                statusCode: statusCode,
-                on: connection,
-                clientIP: clientIP,
-                method: method,
-                path: path
-            )
+            self.ioQueue.async {
+                self.sendNextChunk(handle: handle, remaining: length, totalPlanned: Int(length), statusCode: statusCode, ctx: ctx)
+            }
         })
     }
 
     private func sendNextChunk(
         handle: FileHandle,
         remaining: Int64,
-        totalSent: Int,
+        totalPlanned: Int,
         statusCode: Int,
-        on connection: NWConnection,
-        clientIP: String,
-        method: String,
-        path: String
+        ctx: RequestContext
     ) {
-        if remaining <= 0 {
-            try? handle.close()
-            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                connection.cancel()
-            })
-            logRequest(clientIP: clientIP, method: method, path: path, status: statusCode, bytes: totalSent)
-            return
-        }
-
         let toRead = Int(min(512 * 1024, remaining))
         let chunk: Data?
         do {
             chunk = try handle.read(upToCount: toRead)
         } catch {
             try? handle.close()
-            connection.cancel()
+            ctx.connection.cancel()
             return
         }
 
         guard let data = chunk, !data.isEmpty else {
             try? handle.close()
-            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
-                connection.cancel()
+            ctx.connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                ctx.connection.cancel()
             })
-            logRequest(clientIP: clientIP, method: method, path: path, status: statusCode, bytes: totalSent - Int(remaining))
+            logRequest(ctx, status: statusCode, bytes: totalPlanned - Int(remaining))
             return
         }
 
         let nextRemaining = remaining - Int64(data.count)
         let isLast = (nextRemaining <= 0)
-        connection.send(content: data, isComplete: isLast, completion: .contentProcessed { [weak self] error in
+        ctx.connection.send(content: data, isComplete: isLast, completion: .contentProcessed { [weak self] error in
             guard let self else {
                 try? handle.close()
                 return
             }
             if error != nil {
                 try? handle.close()
-                connection.cancel()
+                ctx.connection.cancel()
                 return
             }
             if isLast {
                 try? handle.close()
-                connection.cancel()
-                self.logRequest(clientIP: clientIP, method: method, path: path, status: statusCode, bytes: totalSent)
+                ctx.connection.cancel()
+                self.logRequest(ctx, status: statusCode, bytes: totalPlanned)
             } else {
-                self.sendNextChunk(
-                    handle: handle,
-                    remaining: nextRemaining,
-                    totalSent: totalSent,
-                    statusCode: statusCode,
-                    on: connection,
-                    clientIP: clientIP,
-                    method: method,
-                    path: path
-                )
+                self.ioQueue.async {
+                    self.sendNextChunk(handle: handle, remaining: nextRemaining, totalPlanned: totalPlanned, statusCode: statusCode, ctx: ctx)
+                }
             }
         })
     }
 
-    private func sendRangeNotSatisfiable(
-        fileSize: Int64,
-        on connection: NWConnection,
-        clientIP: String,
-        method: String,
-        path: String
-    ) {
+    private func sendRangeNotSatisfiable(fileSize: Int64, ctx: RequestContext) {
         let header = Self.buildHTTPHeader(
             status: 416,
             reason: "Requested Range Not Satisfiable",
@@ -500,23 +420,14 @@ final class LocalHTTPServer: @unchecked Sendable {
                 ("Connection", "close"),
             ]
         )
-        connection.send(content: header, isComplete: true, completion: .contentProcessed { _ in
-            connection.cancel()
+        ctx.connection.send(content: header, isComplete: true, completion: .contentProcessed { _ in
+            ctx.connection.cancel()
         })
-        logRequest(clientIP: clientIP, method: method, path: path, status: 416, bytes: 0)
+        logRequest(ctx, status: 416, bytes: 0)
     }
 
-    private func sendJSON<T: Encodable>(
-        _ payload: T,
-        status: Int,
-        isHead: Bool = false,
-        on connection: NWConnection,
-        clientIP: String,
-        method: String,
-        path: String
-    ) {
-        let encoder = JSONEncoder()
-        let body = (try? encoder.encode(payload)) ?? Data("{}".utf8)
+    private func sendJSON<T: Encodable>(_ payload: T, status: Int, ctx: RequestContext) {
+        let body = (try? JSONEncoder().encode(payload)) ?? Data("{}".utf8)
         let header = Self.buildHTTPHeader(
             status: status,
             reason: Self.reasonPhrase(for: status),
@@ -528,36 +439,29 @@ final class LocalHTTPServer: @unchecked Sendable {
             ]
         )
         var packet = header
-        if !isHead {
-            packet.append(body)
+        let bodyToSend = HTTPResponseHeadGuard.bodyToSend(isHead: ctx.isHead, body: body)
+        if !bodyToSend.isEmpty {
+            packet.append(bodyToSend)
         }
-        connection.send(content: packet, isComplete: true, completion: .contentProcessed { _ in
-            connection.cancel()
+        ctx.connection.send(content: packet, isComplete: true, completion: .contentProcessed { _ in
+            ctx.connection.cancel()
         })
-        logRequest(clientIP: clientIP, method: method, path: path, status: status, bytes: isHead ? 0 : body.count)
+        logRequest(ctx, status: status, bytes: bodyToSend.count)
     }
 
-    private func sendJSONError(
-        on connection: NWConnection,
-        status: Int,
-        reason: String,
-        clientIP: String,
-        method: String,
-        path: String
-    ) {
-        sendJSON(["error": reason], status: status, isHead: false, on: connection, clientIP: clientIP, method: method, path: path)
+    private func sendJSONError(_ ctx: RequestContext, status: Int, reason: String) {
+        sendJSON(["error": reason], status: status, ctx: ctx)
     }
 
-    private func logRequest(clientIP: String, method: String, path: String, status: Int, bytes: Int) {
-        let entry = RequestLogEntry(
+    private func logRequest(_ ctx: RequestContext, status: Int, bytes: Int) {
+        onRequestLog?(RequestLogEntry(
             timestamp: Date(),
-            clientIP: clientIP,
-            method: method,
-            path: path,
+            clientIP: ctx.clientIP,
+            method: ctx.method,
+            path: ctx.path,
             statusCode: status,
             responseBytes: bytes
-        )
-        onRequestLog?(entry)
+        ))
     }
 
     private func clientIP(of connection: NWConnection) -> String {

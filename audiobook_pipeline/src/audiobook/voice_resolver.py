@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Optional
 
+from .i18n import t
 from .models import AuthorGender, DEFAULT_TTS_ENGINE, TTSEngine, VoiceProfile
 from .preset_voices import CHILD_VOICE_REFERENCES, PRESET_VOICE_LABELS
 from .public_voice import find_public_author_voice
@@ -135,22 +136,21 @@ def resolve_book_voice(
         )
     if mode == "auto" and ref_audio_override is not None and ref_wav != ref_audio_override:
         print(
-            f"参考音频「{ref_audio_override.name}」无法读取，继续按作者原声优先合成。"
-            "请在「参考音频」选择本机音频文件，音色名称填在「备用音色」。",
+            t("voice.override_unreadable", name=ref_audio_override.name),
             flush=True,
         )
     if mode == "auto" and public_author is not None:
         if ref_wav:
-            print(f"使用本地作者原声：{ref_wav.name}", flush=True)
+            print(t("voice.using_local", name=ref_wav.name), flush=True)
         else:
             sources = scripts_meta.get("sources")
             ref_wav = find_public_author_voice(book_dir, public_author, sources if isinstance(sources, list) else [])
             if ref_wav is None:
-                print("未取得可用的作者原声，使用备用音色。", flush=True)
+                print(t("voice.fallback_preset"), flush=True)
     use_clone = False
     if mode == "voice_clone":
         if ref_wav is None:
-            raise FileNotFoundError(f"已强制指定 voice_clone，但未在 {book_dir / 'voice'} 找到参考音频")
+            raise FileNotFoundError(t("voice.clone_missing_ref", voice_dir=book_dir / "voice"))
         use_clone = True
     elif mode == "auto" and ref_wav is not None:
         use_clone = True

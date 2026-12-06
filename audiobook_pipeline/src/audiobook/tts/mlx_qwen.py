@@ -8,6 +8,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
+from ..i18n import t
 from ..preset_voices import PRESET_VOICE_LABELS
 from .base import SynthesisResult
 
@@ -142,7 +143,7 @@ class QwenCustomVoiceProvider(_BaseQwenProvider):
         self.supported_speakers = supported
         if speaker in PRESET_VOICE_LABELS and supported and speaker not in supported:
             self.unload()
-            raise ValueError(f"当前内置音色模型不支持「{PRESET_VOICE_LABELS[speaker]}」。")
+            raise ValueError(t("qwen.unsupported_speaker", label=t(f"speaker.{speaker}")))
         self.speaker = speaker if (not supported or speaker in supported) else supported[0]
         self.temperature = temperature
         self.top_p = top_p
@@ -378,7 +379,7 @@ class QwenVoiceCloneProvider(_BaseQwenProvider):
             can_batch = can_batch and bool(self.ref_text)
         if batch_size <= 1 or len(items) <= 1 or not can_batch:
             if batch_size > 1 and len(items) > 1:
-                print("当前模型不支持此配音方式的并行合成，改为逐句处理。", flush=True)
+                print(t("qwen.batch_unsupported"), flush=True)
             for seq_idx, text, instruct in items:
                 res = self.synthesize(text, instruct=instruct, language=language)
                 results[seq_idx] = res
@@ -388,7 +389,7 @@ class QwenVoiceCloneProvider(_BaseQwenProvider):
 
         qwen_lang = normalize_qwen_language(language)
         sorted_items = sorted(items, key=lambda x: len(x[1]))
-        print(f"并行合成，每批最多 {min(batch_size, len(items))} 句。", flush=True)
+        print(t("qwen.batch_start", count=min(batch_size, len(items))), flush=True)
 
         for start in range(0, len(sorted_items), batch_size):
             chunk = sorted_items[start : start + batch_size]
@@ -414,7 +415,7 @@ class QwenVoiceCloneProvider(_BaseQwenProvider):
                     if br.token_count < max_tok and _is_valid_duration(text, len(trimmed) / max(1, sr)):
                         results[seq_idx] = SynthesisResult(audio=trimmed, sample_rate=sr)
             except Exception as exc:
-                print(f"并行合成遇到问题，剩余句子逐句重试：{exc}", flush=True)
+                print(t("qwen.batch_retry", exc=exc), flush=True)
             finally:
                 gen.close()
 

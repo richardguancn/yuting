@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from .audio_packager import _staged_output
+from .i18n import t
 
 
 def save_book_image(book_dir: Path, content: bytes, extension: str) -> str:
@@ -24,7 +25,7 @@ def native_import_command(helper: Path | None, option: str, method: str, work: P
         return [str(helper), option]
     swift = shutil.which("swift")
     if swift is None:
-        raise RuntimeError("请在鱼听 Mac 应用内导入，或安装 Swift 命令行工具后重试。")
+        raise RuntimeError(t("images.swift_required"))
     script = work / "import_book.swift"
     implementation = Path(__file__).with_name("PDFBookReader.swift").read_text(encoding="utf-8")
     script.write_text(implementation + f"\nexit(PDFBookReader.{method}(Array(CommandLine.arguments.dropFirst())))\n", encoding="utf-8")
